@@ -1,0 +1,42 @@
+name: Google Sheets write test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
+          service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets
+      - name: Write, read and clean up temporary tab
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SHEET_ID: ${{ vars.SPREADSHEET_ID }}
+        run: |
+          python - <<'PY'
+          import os, json, urllib.request, urllib.parse, uuid
+          base = 'https://sheets.googleapis.com/v4/spreadsheets/' + os.environ['SHEET_ID']
+          def request(path, method='GET', data=None):
+              req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None, headers={'Authorization': 'Bearer ' + os.environ['ACCESS_TOKEN'], 'Content-Type': 'application/json'}, method=method)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+          title = '_agent_test_' + uuid.uuid4().hex[:12]
+          result = request(':batchUpdate', 'POST', {'requests':[{'addSheet':{'properties':{'title':title}}}]})
+          sid = result['replies'][0]['addSheet']['properties']['sheetId']
+          try:
+              path = '/values/' + urllib.parse.quote(title + '!A1', safe='')
+              request(path + '?valueInputOption=RAW', 'PUT', {'values':[['COLORHUNTER_WRITE_OK']]})
+              assert request(path)['values'] == [['COLORHUNTER_WRITE_OK']]
+              print('Write and read verified')
+          finally:
+              request(':batchUpdate', 'POST', {'requests':[{'deleteSheet':{'sheetId':sid}}]})
+              print('Temporary tab removed')
+          PY
