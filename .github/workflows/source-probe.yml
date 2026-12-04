@@ -1,0 +1,15 @@
+name: Source access diagnostic
+on:
+  push:
+    paths:
+      - '.github/workflows/source-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: python source_probe.py
