@@ -1,0 +1,27 @@
+name: Google Sheets connection test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
+          service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets.readonly
+      - name: Verify spreadsheet access
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SHEET_ID: ${{ vars.SPREADSHEET_ID }}
+        run: |
+          test -n "$SHEET_ID" || { echo "Set repository variable SPREADSHEET_ID"; exit 1; }
+          curl --silent --show-error --fail --output /dev/null --header "Authorization: Bearer $ACCESS_TOKEN" "https://sheets.googleapis.com/v4/spreadsheets/$SHEET_ID?fields=spreadsheetId"
+          echo "Read-only spreadsheet access confirmed"
