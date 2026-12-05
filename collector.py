@@ -122,7 +122,7 @@ class Collector:
             raise rules
         return rules
 
-    def verify(self, candidate):
+    def verify(self, candidate, *, discover_profile=False):
         url = candidate["source_url"]
         origin = source_origin(url, self.allowed_hosts)
         rules, denials = self.robots(origin)
@@ -157,6 +157,12 @@ class Collector:
         page_words = f" {words(' '.join(page.words))} "
         if not name or f" {name} " not in page_words:
             raise SourceError("name_not_confirmed")
+        if discover_profile:
+            if not re.search(r"дизайн(?:ер(?:а|ом|ы)?|а)? интерьер", page_words):
+                raise SourceError("profession_not_confirmed")
+            if len(profiles) != 1:
+                raise SourceError("instagram_link_missing_or_ambiguous")
+            candidate = {**candidate, "instagram_url": next(iter(profiles))}
         if profiles != {candidate["instagram_url"]}:
             raise SourceError("instagram_link_missing_or_ambiguous")
         verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
+from tavily_source import discover_portfolios
 from wikidata_source import discover
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
@@ -26,7 +27,8 @@ def reviewed_batch(environ, report=None):
     inline = environ.get("INSTAGRAM_REVIEWED_BATCH", "")
     feed = environ.get("INSTAGRAM_REVIEWED_FEED_URL", "")
     wikidata = environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true"
-    if (inline and feed) or (not inline and not feed and not wikidata):
+    tavily = environ.get("INSTAGRAM_ENABLE_TAVILY") == "true"
+    if (inline and feed) or (not inline and not feed and not wikidata and not tavily):
         raise SourceError("configure_one_reviewed_source")
     if feed:
         url = urlsplit(feed)
@@ -36,7 +38,7 @@ def reviewed_batch(environ, report=None):
         inline = read_url(feed, {"Authorization": "Bearer " + token},
                           max_body=512_000, content_type="application/json")
     batch = json.loads(inline) if inline else []
-    if not isinstance(batch, list) or len(batch) > MAX_CANDIDATES or (not batch and not wikidata):
+    if not isinstance(batch, list) or len(batch) > MAX_CANDIDATES or (not batch and not wikidata and not tavily):
         raise SourceError("invalid_reviewed_batch_size")
     hosts = set(environ.get("INSTAGRAM_ALLOWED_HOSTS", "").lower().split())
     if not hosts or hosts & INSTAGRAM_HOSTS or any(
@@ -47,7 +49,7 @@ def reviewed_batch(environ, report=None):
         try:
             discovered, counts = discover(hosts)
         except SourceError as error:
-            if not batch or report is None:
+            if report is None or (not batch and not tavily):
                 raise
             report["source_errors"][str(error)] += 1
         else:
@@ -117,6 +119,39 @@ def select(batch, collector, seen, limit, report):
     return records
 
 
+
+def supplement_with_tavily(environ, collector, seen, limit, report):
+    metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
+    report["tavily"] = metrics
+    try:
+        batch = discover_portfolios(environ, collector.allowed_hosts, metrics)
+    except SourceError as error:
+        metrics["error"] = str(error)
+        return []
+    except (ValueError, KeyError, TypeError, LookupError):
+        metrics["error"] = "tavily_invalid_response"
+        return []
+    records = []
+    deadline = time.monotonic() + 8 * 60
+    for candidate in batch:
+        if len(records) >= limit or time.monotonic() >= deadline:
+            break
+        try:
+            verified = collector.verify(candidate, discover_profile=True)
+        except SourceError as error:
+            report["source_errors"][str(error)] += 1
+            continue
+        match = seen.match(verified)
+        if match in {"duplicate_instagram", "duplicate_name"}:
+            report["duplicate"] += 1
+            report["identity_checks"][match] += 1
+            continue
+        records.append(verified)
+        seen.add(verified["name"], None, verified["instagram_url"])
+    metrics["verified"] = len(records)
+    return records
+
+
 def run(environ, write, report, row_limit=HOURLY_LIMIT):
     sheets = Sheets(
         environ.get("SPREADSHEET_ID", ""),
@@ -133,10 +168,12 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
     batch, collector = reviewed_batch(environ, report)
     discovery_errors = sum(report["source_errors"].values())
     records = select(batch, collector, existing, limit, report)
-    report["verified"] = len(records)
     report["unprocessed"] = len(batch) - (
         len(records) + report["duplicate"] + report["invalid"] + sum(report["source_errors"].values())
     ) + discovery_errors
+    if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true" and len(records) < limit:
+        records.extend(supplement_with_tavily(environ, collector, existing, limit - len(records), report))
+    report["verified"] = len(records)
     if write and records:
         target_profiles, existing = sheets.snapshot()
         fresh = [record for record in records if existing.match(record) not in {"duplicate_instagram", "duplicate_name"}]

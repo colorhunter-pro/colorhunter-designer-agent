@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from collector import SourceError
 from identity import Identities
-from tavily_source import compare, pilot, profile_result, require_free_quota
+from tavily_source import compare, discover_portfolios, pilot, profile_result, require_free_quota
 
 
 class TavilyTests(unittest.TestCase):
@@ -39,11 +39,32 @@ class TavilyTests(unittest.TestCase):
         report = dict.fromkeys(("attempted", "completed", "reported_credits", "usage_responses", "results"), 0)
         with patch("tavily_source.Sheets") as sheets, patch("tavily_source.request") as request:
             sheets.return_value.snapshot.return_value = (set(), Identities())
-            request.side_effect = [{"account": account}] + [result] * 10
+            request.side_effect = [{"account": account}, result] * 10
             pilot({"TAVILY_API_KEY": "test-key"}, report)
         self.assertEqual(report["reported_credits"], 10)
-        self.assertEqual(request.call_count, 11)
-        for call in request.call_args_list[1:]:
+        self.assertEqual(request.call_count, 20)
+        for call in request.call_args_list[1::2]:
             self.assertEqual(call.args[2]["search_depth"], "basic")
             self.assertFalse(call.args[2]["auto_parameters"])
         sheets.return_value.append_and_verify.assert_not_called()
+
+
+    def test_scheduled_search_only_returns_approved_evidence_pages(self):
+        account = {"current_plan": "Researcher", "plan_limit": 1000, "plan_usage": 999,
+                   "paygo_usage": 0, "paygo_limit": 0}
+        title = "Анна Пример — дизайнер интерьера"
+        result = {"usage": {"credits": 1}, "results": [
+            {"url": "https://studio.example/anna", "title": title},
+            {"url": "https://studio.example/anna", "title": title},
+            {"url": "https://instagram.com/anna", "title": title},
+            {"url": "https://studio.example@unapproved.example/anna", "title": title},
+        ]}
+        report = {}
+        with patch("tavily_source.request", side_effect=[{"account": account}, result]) as request:
+            candidates = discover_portfolios({"TAVILY_API_KEY": "test-key"}, {"studio.example"}, report)
+        self.assertEqual(candidates, [{"name": "Анна Пример", "source_url": "https://studio.example/anna"}])
+        self.assertEqual(report["reported_credits"], 1)
+        self.assertEqual(request.call_count, 2)
+        payload = request.call_args.args[2]
+        self.assertEqual((payload["search_depth"], payload["max_results"]), ("basic", 20))
+        self.assertFalse(payload["auto_parameters"])

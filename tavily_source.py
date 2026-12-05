@@ -1,4 +1,5 @@
 """Run a bounded read-only Tavily search and compare leads with Google Sheets."""
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -32,7 +33,7 @@ def request(token, endpoint, payload=None):
         raise SourceError(f"tavily_{endpoint}_failed") from None
 
 
-def require_free_quota(data):
+def require_free_quota(data, credits=MAX_CREDITS):
     account = data["account"]
     if (str(account["current_plan"]).casefold() not in {"researcher", "free"}
             or account["plan_limit"] != 1000
@@ -43,8 +44,69 @@ def require_free_quota(data):
     key = data.get("key", {})
     if key.get("limit") is not None:
         remaining = min(remaining, key["limit"] - key["usage"])
-    if remaining < MAX_CREDITS:
+    if remaining < credits:
         raise SourceError("tavily_insufficient_free_credits")
+
+
+# One basic search per scheduled run is at most 744 credits in a 31-day
+# month. Account and key quotas are checked even when other clients use them.
+PORTFOLIO_TERMS = ('"портфолио"', '"дизайн студия"', '"обо мне"')
+PORTFOLIO_TITLE = re.compile(
+    r"^\s*([А-ЯЁ][а-яё-]+ [А-ЯЁ][а-яё-]+)"
+    r"\s*[|—–:,-].*?(?i:дизайнер интерьер|дизайн интерьер)",
+)
+
+
+def search_payload(query, domains, max_results):
+    return {
+        "query": query, "include_domains": domains,
+        "search_depth": "basic", "auto_parameters": False, "max_results": max_results,
+        "include_answer": False, "include_raw_content": False, "include_usage": True,
+    }
+
+
+def discover_portfolios(environ, allowed_hosts, report, *, now=None):
+    """Find evidence pages; the collector establishes identity using their HTML."""
+    token = environ.get("TAVILY_API_KEY")
+    if not token:
+        raise SourceError("missing_tavily_secret")
+    require_free_quota(request(token, "usage"), 1)
+    hour = int((now or datetime.now(timezone.utc)).timestamp()) // 3600
+    city = CITIES[hour % len(CITIES)]
+    term = PORTFOLIO_TERMS[(hour // len(CITIES)) % len(PORTFOLIO_TERMS)]
+    hosts = sorted(allowed_hosts)
+    offset = (hour // len(CITIES) // len(PORTFOLIO_TERMS)) % len(hosts)
+    domains = (hosts[offset:] + hosts[:offset])[:20]
+    report["attempted"] = 1
+    result = request(token, "search", search_payload(
+        f'"дизайнер интерьера" {city} {term} Instagram', domains, 20,
+    ))
+    report["completed"] = 1
+    credits = result.get("usage", {}).get("credits")
+    if type(credits) is int:
+        report["reported_credits"] = credits
+    if type(credits) is not int or credits != 1:
+        raise SourceError("tavily_credit_usage_unconfirmed")
+
+    candidates = []
+    seen = set()
+    for row in result["results"]:
+        title, url = row.get("title"), row.get("url")
+        if not isinstance(title, str) or not isinstance(url, str):
+            continue
+        name = PORTFOLIO_TITLE.match(title)
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if not name or parts.scheme != "https" or parts.netloc.lower() not in domains:
+            continue
+        if parts.query or parts.fragment or url in seen:
+            continue
+        seen.add(url)
+        candidates.append({"name": name[1], "source_url": url})
+    report["evidence_candidates"] = len(candidates)
+    return candidates
 
 
 def profile_result(result):
@@ -87,6 +149,9 @@ def pilot(environ, report):
     )
     target_profiles, identities = sheets.snapshot()
     report["checked_both_tabs"] = True
+    if len(target_profiles) >= 50_000:
+        report["goal_reached"] = True
+        return
     candidates = discover(environ, report)
     compare(candidates, identities, target_profiles, report)
 
@@ -95,18 +160,17 @@ def discover(environ, report):
     token = environ.get("TAVILY_API_KEY")
     if not token:
         raise SourceError("missing_tavily_secret")
-    require_free_quota(request(token, "usage"))
+    require_free_quota(request(token, "usage"), 1)
     report["free_plan_verified"] = True
     candidates = {}
     for city in CITIES:
         report["attempted"] += 1
         try:
-            result = request(token, "search", {
-                "query": f"дизайнер интерьера {city} Россия портфолио Instagram",
-                "include_domains": ["instagram.com"],
-                "search_depth": "basic", "auto_parameters": False, "max_results": 10,
-                "include_answer": False, "include_raw_content": False, "include_usage": True,
-            })
+            if report["attempted"] > 1:
+                require_free_quota(request(token, "usage"), 1)
+            result = request(token, "search", search_payload(
+                f"дизайнер интерьера {city} Россия портфолио Instagram", ["instagram.com"], 10,
+            ))
         except SourceError as error:
             report["error"] = str(error)
             break
@@ -115,6 +179,9 @@ def discover(environ, report):
         if type(credits) is int:
             report["reported_credits"] += credits
             report["usage_responses"] += 1
+        if type(credits) is not int or credits != 1:
+            report["error"] = "tavily_credit_usage_unconfirmed"
+            break
         rows = result["results"]
         report["results"] += len(rows)
         for row in rows:

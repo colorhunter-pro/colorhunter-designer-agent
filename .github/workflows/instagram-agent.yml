@@ -23,28 +23,31 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   collect:
-    if: github.ref == 'refs/heads/main' && inputs.tavily != true
+    if: github.ref == 'refs/heads/main' && inputs.tavily != true && (github.event_name != 'schedule' || github.run_attempt == '1')
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
       RUN_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.limit || 50 }}
-      WRITE: ${{ vars.INSTAGRAM_ENABLE_WRITES == 'true' && (github.event_name == 'schedule' || inputs.write == true) }}
+      WRITE: ${{ vars.INSTAGRAM_ENABLE_WRITES != 'false' && (github.event_name == 'schedule' || inputs.write == true) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         id: auth
         with:
           workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
           service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
+          create_credentials_file: false
           token_format: access_token
           access_token_scopes: ${{ env.WRITE == 'true' && 'https://www.googleapis.com/auth/spreadsheets' || 'https://www.googleapis.com/auth/spreadsheets.readonly' }}
       - name: Verify candidates and report aggregate results
@@ -53,7 +56,9 @@ jobs:
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
           OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
-          INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA }}
+          INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA || 'true' }}
+          INSTAGRAM_ENABLE_TAVILY: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
           INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}
@@ -67,20 +72,24 @@ jobs:
 
   tavily:
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tavily == true
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         id: auth
         with:
           workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
           service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
+          create_credentials_file: false
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/spreadsheets.readonly
       - name: Search and compare without writing
