@@ -1,9 +1,16 @@
 name: Instagram designer directory
 on:
+  push:
+    branches: ['codex/instagram-designer-directory']
+    paths: ['tavily_source.py']
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
+      tavily:
+        description: Run read-only Tavily discovery (up to 10 free credits)
+        type: boolean
+        default: false
       write:
         description: Append verified profiles to the production spreadsheet
         type: boolean
@@ -23,7 +30,7 @@ permissions:
 
 jobs:
   collect:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.tavily != true
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
@@ -60,3 +67,30 @@ jobs:
           else
             python instagram_agent.py --limit "$RUN_LIMIT"
           fi
+
+  tavily:
+    if: (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tavily == true) || (github.ref == 'refs/heads/codex/instagram-designer-directory' && github.event_name == 'push' && github.run_attempt == 1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
+          service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets.readonly
+      - name: Search and compare without writing
+        env:
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          SHEETS_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
+          OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
+        run: python tavily_source.py
