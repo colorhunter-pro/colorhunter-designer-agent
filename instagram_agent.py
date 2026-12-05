@@ -1,6 +1,7 @@
 """Verify reviewed Instagram candidates and optionally append them to Google Sheets."""
 import argparse
 from collections import Counter
+from datetime import date, datetime, timezone
 import http.client
 import json
 import os
@@ -13,6 +14,7 @@ from collector import Collector, SourceError, read_url
 from main import normalize_profile
 from tavily_source import check_scheduled_quota, discover_portfolios
 from wikidata_source import discover
+from osm_source import discover_studios
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
 GOAL = 50_000
@@ -23,12 +25,10 @@ SOURCE_TYPES = {"studio", "directory"}
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 
 
-def reviewed_batch(environ, report=None):
+def load_reviewed_queue(environ):
     inline = environ.get("INSTAGRAM_REVIEWED_BATCH", "")
     feed = environ.get("INSTAGRAM_REVIEWED_FEED_URL", "")
-    wikidata = environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true"
-    tavily = environ.get("INSTAGRAM_ENABLE_TAVILY") == "true"
-    if (inline and feed) or (not inline and not feed and not wikidata and not tavily):
+    if inline and feed:
         raise SourceError("configure_one_reviewed_source")
     if feed:
         url = urlsplit(feed)
@@ -38,27 +38,55 @@ def reviewed_batch(environ, report=None):
         inline = read_url(feed, {"Authorization": "Bearer " + token},
                           max_body=512_000, content_type="application/json")
     batch = json.loads(inline) if inline else []
-    if not isinstance(batch, list) or len(batch) > MAX_CANDIDATES or (not batch and not wikidata and not tavily):
+    if not isinstance(batch, list) or len(batch) > MAX_CANDIDATES:
         raise SourceError("invalid_reviewed_batch_size")
+    return batch
+
+
+def reviewed_batch(environ, report=None):
+    if report is None:
+        report = {"source_errors": Counter()}
     hosts = set(environ.get("INSTAGRAM_ALLOWED_HOSTS", "").lower().split())
-    if not hosts or hosts & INSTAGRAM_HOSTS or any(
-        not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host) for host in hosts
-    ):
-        raise SourceError("invalid_source_allowlist")
-    if wikidata:
+    approved_hosts = {
+        host for host in hosts - INSTAGRAM_HOSTS
+        if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host)
+    }
+    report["source_policy"] = {"approved_hosts": len(approved_hosts), "ignored_entries": len(hosts - approved_hosts)}
+    try:
+        batch = load_reviewed_queue(environ)
+    except SourceError as error:
+        report["source_errors"][str(error)] += 1
+        batch = []
+    except (OSError, ValueError, http.client.HTTPException):
+        report["source_errors"]["reviewed_queue_unavailable"] += 1
+        batch = []
+    report["reviewed_queue"] = len(batch)
+
+    if environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true":
         try:
-            discovered, counts = discover(hosts)
+            discovered, report["wikidata"] = discover(approved_hosts)
         except SourceError as error:
-            if report is None or (not batch and not tavily):
-                raise
             report["source_errors"][str(error)] += 1
         else:
-            if report is not None:
-                report["wikidata"] = counts
-            # Reserve part of a mixed batch for open-data candidates.
-            take = min(len(discovered), MAX_CANDIDATES // 2 if batch else MAX_CANDIDATES)
-            batch = discovered[:take] + batch[:MAX_CANDIDATES - take]
-    return batch, Collector(hosts)
+            batch.extend(discovered[:MAX_CANDIDATES - len(batch)])
+
+    if environ.get("INSTAGRAM_ENABLE_OSM") == "true":
+        try:
+            report["openstreetmap"] = discover_studios()
+        except SourceError as error:
+            report["source_errors"][str(error)] += 1
+    return batch, Collector(approved_hosts)
+
+
+def evidence_date(raw):
+    value = raw.get("verified_at")
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        verified = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value if verified <= datetime.now(timezone.utc).date() else None
 
 
 def reviewed_candidate(raw):
@@ -76,11 +104,17 @@ def reviewed_candidate(raw):
         return None
     try:
         parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname or parts.username or parts.fragment:
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.fragment
+                or parts.hostname.lower() in INSTAGRAM_HOSTS):
             return None
     except ValueError:
         return None
     candidate = {"name": name.strip(), "source_url": url, "instagram_url": instagram}
+    if raw.get("verification") == "manual_external":
+        verified_at = evidence_date(raw)
+        if not verified_at:
+            return None
+        candidate["verified_at"] = verified_at
     company = raw.get("company")
     if isinstance(company, str) and company.strip():
         candidate["company"] = company.strip()
@@ -103,7 +137,13 @@ def select(batch, collector, seen, limit, report):
             report["identity_checks"][match] += 1
             continue
         try:
-            verified = collector.verify(candidate)
+            if "verified_at" in candidate:
+                verified = candidate
+            elif urlsplit(candidate["source_url"]).netloc.lower() in collector.allowed_hosts:
+                verified = collector.verify(candidate)
+            else:
+                report["unapproved_domain_skipped"] = report.get("unapproved_domain_skipped", 0) + 1
+                continue
         except SourceError as error:
             report["source_errors"][str(error)] += 1
             continue
@@ -124,6 +164,10 @@ def supplement_with_tavily(environ, collector, seen, limit, report):
     metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
     report["tavily"] = metrics
     try:
+        if not collector.allowed_hosts:
+            check_scheduled_quota(environ, metrics)
+            metrics["search_skipped"] = "no_approved_domains"
+            return []
         batch = discover_portfolios(environ, collector.allowed_hosts, metrics)
     except SourceError as error:
         metrics["error"] = str(error)
@@ -165,24 +209,12 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
     limit = min(row_limit, GOAL - len(target_profiles))
     if limit <= 0:
         return
-    try:
-        batch, collector = reviewed_batch(environ, report)
-    except SourceError as error:
-        if str(error) == "invalid_source_allowlist" and environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
-            metrics = {"attempted": 0, "completed": 0, "reported_credits": 0}
-            report["tavily"] = metrics
-            try:
-                check_scheduled_quota(environ, metrics)
-            except SourceError as quota_error:
-                metrics["error"] = str(quota_error)
-            except (ValueError, KeyError, TypeError, LookupError):
-                metrics["error"] = "tavily_invalid_response"
-        raise
+    batch, collector = reviewed_batch(environ, report)
     discovery_errors = sum(report["source_errors"].values())
     records = select(batch, collector, existing, limit, report)
     report["unprocessed"] = len(batch) - (
         len(records) + report["duplicate"] + report["invalid"] + sum(report["source_errors"].values())
-    ) + discovery_errors
+    ) + discovery_errors - report.get("unapproved_domain_skipped", 0)
     if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true" and len(records) < limit:
         records.extend(supplement_with_tavily(environ, collector, existing, limit - len(records), report))
     report["verified"] = len(records)

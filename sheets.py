@@ -105,7 +105,7 @@ class Sheets:
         letter = column(index + 1)
         result = set()
         for row in self.values(name, f"{letter}2:{letter}", render="FORMULA"):
-            if not row or (isinstance(row[0], str) and not row[0].strip()):
+            if not row or row[0] is None or (isinstance(row[0], str) and not row[0].strip()):
                 continue
             profile = profile_in_cell(row[0])
             if not profile:
@@ -172,7 +172,8 @@ class Sheets:
             raise SheetsError("unexpected_append_response")
         saved = self.values(TARGET, f"A{start}:{last_column}{end}")
         if len(saved) != len(rows) or any(
-            row + [""] * (len(expected) - len(row)) != expected
+            ["" if value is None else value for value in row]
+            + [""] * (len(expected) - len(row)) != expected
             for row, expected in zip(saved, rows)
         ):
             raise SheetsError("readback_mismatch")

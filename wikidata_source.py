@@ -17,8 +17,8 @@ QUERY = """
 SELECT DISTINCT ?person ?name ?handle ?website WHERE {
   ?person wdt:P31 wd:Q5;
           wdt:P106 wd:Q2133309;
-          wdt:P2003 ?handle;
-          wdt:P856 ?website.
+          wdt:P2003 ?handle.
+  OPTIONAL { ?person wdt:P856 ?website. }
   { ?person wdt:P27 wd:Q159. }
   UNION
   { ?person wdt:P937/wdt:P17 wd:Q159. }

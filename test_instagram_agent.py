@@ -107,6 +107,27 @@ class SheetsTests(unittest.TestCase):
         self.assertEqual(body["values"], [self.expected_row + [""]])
         read.assert_called_once_with(TARGET, "A4:F4")
 
+    def test_readback_accepts_null_cells_and_missing_trailing_cells(self):
+        self.sheets.target_header = self.header
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:F4", "updatedRows": 1}}
+        saved = self.expected_row.copy()
+        saved[1] = None
+        with patch.object(self.sheets, "request", return_value=response):
+            with patch.object(self.sheets, "values", return_value=[saved]):
+                self.assertEqual(self.sheets.append_and_verify([RECORD]), 1)
+
+    def test_readback_rejects_nonempty_value_in_blank_cell(self):
+        self.sheets.target_header = self.header
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:F4", "updatedRows": 1}}
+        for value in (0, False, " "):
+            with self.subTest(value=value):
+                saved = self.expected_row.copy()
+                saved[1] = value
+                with patch.object(self.sheets, "request", return_value=response):
+                    with patch.object(self.sheets, "values", return_value=[saved]):
+                        with self.assertRaisesRegex(SheetsError, "readback_mismatch"):
+                            self.sheets.append_and_verify([RECORD])
+
     def test_production_header_mapping_writes_handle_url_source_and_date(self):
         sheets = Sheets("test_workbook", "test_token", DEFAULT_HEADERS, "Instagram")
         sheets.target_header = [
@@ -152,7 +173,7 @@ class SheetsTests(unittest.TestCase):
 
 class RunTests(unittest.TestCase):
     def execute(self, snapshots, batch, *, write=False, append_error=None):
-        collector = Mock()
+        collector = Mock(allowed_hosts={"studio.example"})
         collector.verify.side_effect = lambda candidate: {**RECORD, **candidate}
         sheets = Mock()
         sheets.snapshot.side_effect = [(target, Identities(existing)) for target, existing in snapshots]
@@ -211,3 +232,35 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["error"], "readback_mismatch")
         self.assertEqual(sheets.append_and_verify.call_count, 1)
         self.assertNotIn(PROFILE, json.dumps(report))
+
+
+
+class IndependentSourcesTests(unittest.TestCase):
+    def test_empty_allowlist_keeps_independent_sources_and_reviewed_queue(self):
+        manual = {**CANDIDATE, "verification": "manual_external", "verified_at": "2026-01-01"}
+        environ = {
+            "INSTAGRAM_ENABLE_WIKIDATA": "true", "INSTAGRAM_ENABLE_OSM": "true",
+            "INSTAGRAM_REVIEWED_BATCH": json.dumps([CANDIDATE, manual]),
+        }
+        from collections import Counter
+        report = {"source_errors": Counter(), "identity_checks": Counter(), "duplicate": 0, "invalid": 0}
+        with patch.object(instagram_agent, "discover", return_value=([], {"bindings": 1})) as wikidata:
+            with patch.object(instagram_agent, "discover_studios", return_value={"studio_leads": 2}) as osm:
+                batch, collector = instagram_agent.reviewed_batch(environ, report)
+        with patch.object(collector, "fetch") as fetch:
+            records = instagram_agent.select(batch, collector, Identities(), 50, report)
+        wikidata.assert_called_once_with(set())
+        osm.assert_called_once()
+        fetch.assert_not_called()
+        self.assertEqual(records, [RECORD])
+        self.assertEqual(report["unapproved_domain_skipped"], 1)
+
+    def test_tavily_checks_quota_without_searching_when_no_domains_are_approved(self):
+        report = {}
+        with patch.object(instagram_agent, "check_scheduled_quota") as usage:
+            with patch.object(instagram_agent, "discover_portfolios") as search:
+                records = instagram_agent.supplement_with_tavily({}, Collector(set()), Identities(), 50, report)
+        usage.assert_called_once()
+        search.assert_not_called()
+        self.assertEqual(records, [])
+        self.assertEqual(report["tavily"]["search_skipped"], "no_approved_domains")

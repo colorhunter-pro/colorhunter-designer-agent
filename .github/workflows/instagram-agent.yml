@@ -56,6 +56,7 @@ jobs:
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
           OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
+          INSTAGRAM_ENABLE_OSM: ${{ vars.INSTAGRAM_ENABLE_OSM || 'true' }}
           INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA || 'true' }}
           INSTAGRAM_ENABLE_TAVILY: ${{ (github.event_name == 'schedule' || inputs.write == true) && 'true' || 'false' }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
