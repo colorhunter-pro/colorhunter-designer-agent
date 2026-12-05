@@ -1,0 +1,213 @@
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
+
+import instagram_agent
+from identity import Identities
+from collector import Collector, SourceError
+from sheets import DEFAULT_HEADERS, OTHER_TAB, Sheets, SheetsError, TARGET
+
+PROFILE = "https://www.instagram.com/example_designer/"
+OTHER_PROFILE = "https://www.instagram.com/example_other/"
+SOURCE = "https://studio.example/about"
+CANDIDATE = {
+    "reviewed": True,
+    "source_type": "studio",
+    "name": "Example Designer",
+    "source_url": SOURCE,
+    "instagram_url": PROFILE,
+}
+RECORD = {
+    "name": CANDIDATE["name"],
+    "source_url": SOURCE,
+    "instagram_url": PROFILE,
+    "verified_at": "2026-01-01",
+}
+HEADERS = {
+    "name": "Имя", "instagram_url": "Instagram", "source_url": "Источник",
+    "verified_at": "Проверено", "phone": "Телефон",
+}
+PUBLIC_PAGE = f'<h1>Example Designer</h1><a href="{PROFILE}">Instagram</a>'
+
+
+class SourceTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = Collector({"studio.example"})
+
+    def test_confirms_name_and_unique_link(self):
+        with patch.object(self.collector, "fetch", side_effect=["User-agent: *", PUBLIC_PAGE]):
+            record = self.collector.verify(CANDIDATE)
+        self.assertEqual(record["instagram_url"], PROFILE)
+        self.assertRegex(record["verified_at"], r"^\d{4}-\d{2}-\d{2}$")
+
+    def test_robots_wildcard_blocks_page(self):
+        with patch.object(self.collector, "fetch", return_value="User-agent: *\nDisallow: /ab*$") as fetch:
+            with self.assertRaisesRegex(SourceError, "robots_denied"):
+                self.collector.verify(CANDIDATE)
+        fetch.assert_called_once()
+
+    def test_ambiguous_instagram_links_are_rejected(self):
+        html = PUBLIC_PAGE + f'<a href="{OTHER_PROFILE}">Other profile</a>'
+        with patch.object(self.collector, "fetch", side_effect=["User-agent: *", html]):
+            with self.assertRaisesRegex(SourceError, "instagram_link_missing_or_ambiguous"):
+                self.collector.verify(CANDIDATE)
+
+    def test_blocked_host_is_suspended_for_rest_of_batch(self):
+        with patch.object(self.collector, "fetch",
+                          side_effect=["User-agent: *", SourceError("source_http_429")]) as fetch:
+            with self.assertRaisesRegex(SourceError, "source_http_429"):
+                self.collector.verify(CANDIDATE)
+            with self.assertRaisesRegex(SourceError, "source_suspended"):
+                self.collector.verify(CANDIDATE)
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_unapproved_host_never_requested(self):
+        with patch.object(self.collector, "fetch") as fetch:
+            with self.assertRaisesRegex(SourceError, "source_not_approved"):
+                self.collector.verify({**CANDIDATE, "source_url": "https://example.net/"})
+        fetch.assert_not_called()
+
+
+class SheetsTests(unittest.TestCase):
+    def setUp(self):
+        self.sheets = Sheets("test_workbook", "test_token", HEADERS, "IG")
+        self.header = ["Имя", "Телефон", "Instagram", "Источник", "Проверено", "Компания / студия"]
+        self.expected_row = ["Example Designer", "", PROFILE, SOURCE, "2026-01-01"]
+
+    def test_reads_both_tabs_and_deduplicates_old_formats(self):
+        metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
+        with patch.object(self.sheets, "request", return_value=metadata):
+            with patch.object(self.sheets, "values", side_effect=[
+                [self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]],
+                [["@EXAMPLE_DESIGNER"], [PROFILE]],
+                [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']], [], [],
+            ]) as values:
+                target, all_profiles = self.sheets.snapshot()
+        self.assertEqual(target, {PROFILE})
+        self.assertEqual(all_profiles.profiles, {PROFILE, OTHER_PROFILE})
+        values.assert_any_call(OTHER_TAB, "A2:A", render="FORMULA")
+
+    def test_unreadable_existing_link_fails_closed(self):
+        with patch.object(self.sheets, "values", return_value=[["link label"]]):
+            with self.assertRaisesRegex(SheetsError, "unrecognized_instagram_cell"):
+                self.sheets.profiles(TARGET, 0)
+
+    def test_append_and_readback_respect_target_and_header_order(self):
+        self.sheets.target_header = self.header
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:E4", "updatedRows": 1}}
+        with patch.object(self.sheets, "request", return_value=response) as request:
+            with patch.object(self.sheets, "values", return_value=[self.expected_row]) as read:
+                self.assertEqual(self.sheets.append_and_verify([RECORD]), 1)
+        path, options, body = request.call_args.args
+        from urllib.parse import unquote
+        self.assertEqual(unquote(path), f"/values/'{TARGET}'!A1:F:append")
+        self.assertEqual(options, {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
+        self.assertEqual(body["values"], [self.expected_row + [""]])
+        read.assert_called_once_with(TARGET, "A4:F4")
+
+    def test_production_header_mapping_writes_handle_url_source_and_date(self):
+        sheets = Sheets("test_workbook", "test_token", DEFAULT_HEADERS, "Instagram")
+        sheets.target_header = [
+            "Имя и фамилия", "Компания / студия", "Email", "Телефон", "Telegram", "MAX",
+            "WhatsApp", "ВКонтакте", "Instagram", "Другие соцсети", "Сайт", "Город",
+            "Адрес", "Специализация", "Услуги", "Ссылка на профиль Instagram", "Портфолио",
+            "Количество подписчиков Instagram", "Количество публикаций Instagram",
+            "Стоимость услуг", "Опыт работы", "Дата проверки", "Примечания",
+            "Совпадение с INMYROOM", "Приглашение отправлено", "Дата обращения",
+            "Ответ дизайнера", "Статус сотрудничества",
+        ]
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:W4", "updatedRows": 1}}
+        with patch.object(sheets, "request", return_value=response) as append:
+            with patch.object(sheets, "values", side_effect=lambda *args: append.call_args.args[2]["values"]):
+                self.assertEqual(sheets.append_and_verify([RECORD]), 1)
+        row = append.call_args.args[2]["values"][0]
+        self.assertEqual({i + 1: value for i, value in enumerate(row) if value}, {
+            1: "Example Designer", 9: "@example_designer", 16: PROFILE,
+            22: "2026-01-01", 23: SOURCE,
+        })
+
+    def test_snapshot_merges_target_url_and_handle_columns(self):
+        mapping = {**HEADERS, "instagram_handle": "Instagram handle"}
+        sheets = Sheets("test_workbook", "test_token", mapping, "IG")
+        metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
+        with patch.object(sheets, "request", return_value=metadata):
+            with patch.object(sheets, "values", side_effect=[
+                [self.header + ["Instagram handle"]], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]],
+                [[PROFILE]], [["@example_other"]], [["https://instagram.com/legacy_only/"]], [], [],
+            ]):
+                target, all_profiles = sheets.snapshot()
+        self.assertEqual(target, {PROFILE, OTHER_PROFILE})
+        self.assertEqual(all_profiles.profiles, {PROFILE, OTHER_PROFILE, "https://www.instagram.com/legacy_only/"})
+
+    def test_readback_mismatch_is_unconfirmed(self):
+        self.sheets.target_header = self.header
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:E4", "updatedRows": 1}}
+        with patch.object(self.sheets, "request", return_value=response):
+            with patch.object(self.sheets, "values", return_value=[["wrong row"]]):
+                with self.assertRaisesRegex(SheetsError, "readback_mismatch"):
+                    self.sheets.append_and_verify([RECORD])
+
+
+class RunTests(unittest.TestCase):
+    def execute(self, snapshots, batch, *, write=False, append_error=None):
+        collector = Mock()
+        collector.verify.side_effect = lambda candidate: {**RECORD, **candidate}
+        sheets = Mock()
+        sheets.snapshot.side_effect = [(target, Identities(existing)) for target, existing in snapshots]
+        sheets.append_and_verify.side_effect = append_error or (lambda rows: len(rows))
+        output = io.StringIO()
+        with patch.object(instagram_agent, "Sheets", return_value=sheets):
+            with patch.object(instagram_agent, "reviewed_batch", return_value=(batch, collector)) as feed:
+                with patch("sys.argv", ["instagram_agent.py"] + (["--write"] if write else [])):
+                    with redirect_stdout(output):
+                        exit_code = instagram_agent.main()
+        return json.loads(output.getvalue()), exit_code, sheets, feed
+
+    def test_dry_run_deduplicates_against_other_tab_and_batch(self):
+        other = {**CANDIDATE, "instagram_url": OTHER_PROFILE}
+        report, code, sheets, _ = self.execute([(set(), {OTHER_PROFILE})], [other, CANDIDATE, CANDIDATE])
+        self.assertEqual((report["duplicate"], report["verified"], report["inserted"], code), (2, 1, 0, 0))
+        sheets.append_and_verify.assert_not_called()
+
+    def test_stops_before_reading_sources_when_already_at_goal(self):
+        profiles = set(range(instagram_agent.GOAL))
+        report, _, sheets, feed = self.execute([(profiles, profiles)], [CANDIDATE], write=True)
+        self.assertTrue(report["goal_reached"])
+        feed.assert_not_called()
+        sheets.append_and_verify.assert_not_called()
+
+    def test_batch_is_capped_at_remaining_goal(self):
+        profiles = set(range(instagram_agent.GOAL - 1))
+        other = {**CANDIDATE, "instagram_url": OTHER_PROFILE}
+        report, _, sheets, _ = self.execute([(profiles, profiles)] * 2, [CANDIDATE, other], write=True)
+        self.assertTrue(report["goal_reached"])
+        self.assertEqual(report["inserted"], 1)
+        self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 1)
+
+    def test_hourly_limit(self):
+        batch = [{**CANDIDATE, "name": f"Designer {i}", "instagram_url": f"https://instagram.com/example_{i}"}
+                 for i in range(55)]
+        report, _, sheets, _ = self.execute([(set(), set())] * 2, batch, write=True)
+        self.assertEqual(report["inserted"], 50)
+        self.assertEqual(report["unprocessed"], 5)
+        self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 50)
+
+    def test_rechecks_both_tabs_before_write(self):
+        report, _, sheets, _ = self.execute([(set(), set()), (set(), {PROFILE})], [CANDIDATE], write=True)
+        self.assertEqual(report["duplicate_before_write"], 1)
+        self.assertEqual(report["inserted"], 0)
+        sheets.append_and_verify.assert_not_called()
+
+    def test_failed_readback_does_not_claim_inserts_or_retry(self):
+        report, code, sheets, _ = self.execute(
+            [(set(), set())] * 2, [CANDIDATE], write=True,
+            append_error=SheetsError("readback_mismatch"),
+        )
+        self.assertEqual(code, 1)
+        self.assertIsNone(report["inserted"])
+        self.assertEqual(report["write_status"], "unconfirmed")
+        self.assertEqual(report["error"], "readback_mismatch")
+        self.assertEqual(sheets.append_and_verify.call_count, 1)
+        self.assertNotIn(PROFILE, json.dumps(report))
