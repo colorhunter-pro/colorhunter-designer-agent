@@ -16,6 +16,3 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest -v
-      - name: Live read-only Wikidata discovery pilot
-        continue-on-error: true
-        run: python wikidata_source.py
