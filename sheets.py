@@ -82,7 +82,7 @@ class Sheets:
     def request(self, path, query=None, data=None):
         url = self.base + path
         if query:
-            url += "?" + urlencode(query)
+            url += "?" + urlencode(query, doseq=True)
         request = urllib.request.Request(
             url,
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
@@ -95,16 +95,24 @@ class Sheets:
         path = "/values/" + quote(tab_range(name, cells), safe="")
         return self.request(path, {"valueRenderOption": render}).get("values", [])
 
-    def header(self, name):
-        rows = self.values(name, "1:1")
-        if not rows or not rows[0]:
-            raise SheetsError("missing_sheet_headers")
-        return rows[0]
+    def batch_values(self, ranges, render="UNFORMATTED_VALUE"):
+        response = self.request("/values:batchGet", {
+            "ranges": [tab_range(title, cells) for title, cells in ranges],
+            "valueRenderOption": render,
+        })
+        values = response.get("valueRanges")
+        if not isinstance(values, list) or len(values) != len(ranges):
+            raise SheetsError("unexpected_batch_read_response")
+        return [block.get("values", []) for block in values]
 
     def profiles(self, name, index):
         letter = column(index + 1)
+        return self.parse_profiles(self.values(name, f"{letter}2:{letter}", render="FORMULA"))
+
+    @staticmethod
+    def parse_profiles(rows):
         result = set()
-        for row in self.values(name, f"{letter}2:{letter}", render="FORMULA"):
+        for row in rows:
             if not row or row[0] is None or (isinstance(row[0], str) and not row[0].strip()):
                 continue
             profile = profile_in_cell(row[0])
@@ -113,39 +121,47 @@ class Sheets:
             result.add(profile)
         return result
 
-    def add_identities(self, index, title, headers, name, company):
+    @staticmethod
+    def identity_columns(headers, name, company):
         if headers.count(name) != 1 or headers.count(company) != 1:
             raise SheetsError("identity_headers_mismatch")
         name_index, company_index = headers.index(name), headers.index(company)
         start, end = sorted((name_index, company_index))
-        cells = f"{column(start + 1)}2:{column(end + 1)}"
-        for row in self.values(title, cells):
-            name_offset, company_offset = name_index - start, company_index - start
-            index.add(row[name_offset] if name_offset < len(row) else "",
-                      row[company_offset] if company_offset < len(row) else "")
+        return f"{column(start + 1)}2:{column(end + 1)}", name_index - start, company_index - start
 
     def snapshot(self):
         metadata = self.request("", {"fields": "sheets(properties(title))"})
         titles = [item["properties"]["title"] for item in metadata["sheets"]]
         if len(titles) != 2 or set(titles) != {TARGET, OTHER_TAB}:
             raise SheetsError("unexpected_sheet_tabs")
-        self.target_header = self.header(TARGET)
+        target, other = self.batch_values([(TARGET, "1:1"), (OTHER_TAB, "1:1")])
+        if not target or not target[0] or not other or not other[0]:
+            raise SheetsError("missing_sheet_headers")
+        self.target_header, other_header = target[0], other[0]
         if any(self.target_header.count(header) != 1 for header in self.headers.values()):
             raise SheetsError("target_headers_mismatch")
-        other_header = self.header(OTHER_TAB)
         if other_header.count(self.other_header) != 1:
             raise SheetsError("other_headers_mismatch")
 
-        target_index = self.target_header.index(self.headers["instagram_url"])
-        target_profiles = self.profiles(TARGET, target_index)
+        target_columns = [self.target_header.index(self.headers["instagram_url"])]
         if "instagram_handle" in self.headers:
-            handle_index = self.target_header.index(self.headers["instagram_handle"])
-            target_profiles |= self.profiles(TARGET, handle_index)
-        other_profiles = self.profiles(OTHER_TAB, other_header.index(self.other_header))
-        index = Identities(target_profiles | other_profiles)
-        self.add_identities(index, TARGET, self.target_header, self.headers["name"],
-                            self.headers.get("company", DEFAULT_HEADERS["company"]))
-        self.add_identities(index, OTHER_TAB, other_header, OTHER_NAME, OTHER_COMPANY)
+            target_columns.append(self.target_header.index(self.headers["instagram_handle"]))
+        profile_columns = [(TARGET, idx) for idx in target_columns]
+        profile_columns.append((OTHER_TAB, other_header.index(self.other_header)))
+        profiles = self.batch_values([
+            (title, f"{column(idx + 1)}2:{column(idx + 1)}") for title, idx in profile_columns
+        ], render="FORMULA")
+        target_profiles = set().union(*(self.parse_profiles(rows) for rows in profiles[:-1]))
+        index = Identities(target_profiles | self.parse_profiles(profiles[-1]))
+
+        target_identity = self.identity_columns(self.target_header, self.headers["name"],
+                                                self.headers.get("company", DEFAULT_HEADERS["company"]))
+        other_identity = self.identity_columns(other_header, OTHER_NAME, OTHER_COMPANY)
+        rows_by_tab = self.batch_values([(TARGET, target_identity[0]), (OTHER_TAB, other_identity[0])])
+        for rows, (_, name_offset, company_offset) in zip(rows_by_tab, (target_identity, other_identity)):
+            for row in rows:
+                index.add(row[name_offset] if name_offset < len(row) else "",
+                          row[company_offset] if company_offset < len(row) else "")
         return target_profiles, index
 
     def append_and_verify(self, records):
