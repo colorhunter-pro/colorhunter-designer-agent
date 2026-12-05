@@ -20,6 +20,7 @@ from osm_source import discover_studios
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
 GOAL = 50_000
+DEFAULT_RUN_LIMIT = 10
 HOURLY_LIMIT = 50
 CANDIDATE_BATCH_SIZE = 50
 WRITE_BATCH_SIZE = 5
@@ -119,6 +120,13 @@ def reviewed_candidate(raw):
         if not verified_at:
             return None
         candidate["verified_at"] = verified_at
+        email, phone = raw.get("email"), raw.get("phone")
+        if isinstance(email, str) and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip()) and len(email) <= 254:
+            candidate["email"] = email.strip()
+        if isinstance(phone, str) and re.fullmatch(r"\+?[0-9][0-9 ().-]{5,30}", phone.strip()):
+            digits = re.sub(r"\D", "", phone)
+            if 7 <= len(digits) <= 15:
+                candidate["phone"] = phone.strip()
     company = raw.get("company")
     if isinstance(company, str) and company.strip():
         candidate["company"] = company.strip()
@@ -212,7 +220,7 @@ def supplement_with_tavily(environ, collector, seen, limit, report, *, on_verifi
     return records
 
 
-def run(environ, write, report, row_limit=HOURLY_LIMIT):
+def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
     sheets = Sheets(
         environ.get("SPREADSHEET_ID", ""),
         environ.get("SHEETS_ACCESS_TOKEN", ""),
@@ -324,7 +332,7 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="Append and verify rows in the existing tab")
-    parser.add_argument("--limit", type=int, default=HOURLY_LIMIT, help="Maximum number of verified rows")
+    parser.add_argument("--limit", type=int, default=DEFAULT_RUN_LIMIT, help="Maximum number of verified rows")
     args = parser.parse_args()
     if not 1 <= args.limit <= HOURLY_LIMIT:
         parser.error(f"--limit must be between 1 and {HOURLY_LIMIT}")
