@@ -1,0 +1,143 @@
+"""Read the two existing tabs and append verified records to the Instagram tab."""
+import json
+import re
+import urllib.request
+from urllib.parse import quote, urlencode
+
+from collector import opener
+from main import normalize_profile
+
+TARGET = "Дизайнеры Instagram"
+REQUIRED_FIELDS = {"name", "instagram_url", "source_url", "verified_at"}
+OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links"}
+
+
+class SheetsError(Exception):
+    """A safe, aggregateable Sheets failure category."""
+
+
+def column(index):
+    label = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        label = chr(65 + remainder) + label
+    return label
+
+
+def tab_range(title, cells):
+    return "'" + title.replace("'", "''") + "'!" + cells
+
+
+def profile_in_cell(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    formula = re.fullmatch(r'=HYPERLINK\(\s*"([^"]+)"\s*[,;].*\)', value, re.IGNORECASE)
+    if formula:
+        value = formula[1]
+    if value.startswith("@"):
+        value = "https://www.instagram.com/" + value[1:]
+    elif re.match(r"^(?:www\.)?instagram\.com/", value, re.IGNORECASE):
+        value = "https://" + value
+    elif value.startswith("http://"):
+        value = "https://" + value[7:]
+    return normalize_profile(value)
+
+
+class Sheets:
+    def __init__(self, sheet_id, token, headers, other_instagram_header):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", sheet_id) or not token:
+            raise SheetsError("missing_sheets_configuration")
+        if not isinstance(headers, dict) or not (
+            REQUIRED_FIELDS <= headers.keys() <= REQUIRED_FIELDS | OPTIONAL_FIELDS
+        ):
+            raise SheetsError("invalid_header_mapping")
+        if any(not isinstance(value, str) or not value.strip() for value in headers.values()):
+            raise SheetsError("invalid_header_mapping")
+        if len(set(headers.values())) != len(headers) or not other_instagram_header.strip():
+            raise SheetsError("invalid_header_mapping")
+        self.base = "https://sheets.googleapis.com/v4/spreadsheets/" + sheet_id
+        self.token = token
+        self.headers = headers
+        self.other_header = other_instagram_header
+        self.target_header = []
+
+    def request(self, path, query=None, data=None):
+        url = self.base + path
+        if query:
+            url += "?" + urlencode(query)
+        request = urllib.request.Request(
+            url,
+            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+            data=json.dumps(data).encode() if data is not None else None,
+        )
+        with opener.open(request, timeout=30) as response:
+            return json.load(response)
+
+    def values(self, name, cells, render="UNFORMATTED_VALUE"):
+        path = "/values/" + quote(tab_range(name, cells), safe="")
+        return self.request(path, {"valueRenderOption": render}).get("values", [])
+
+    def header(self, name):
+        rows = self.values(name, "1:1")
+        if not rows or not rows[0]:
+            raise SheetsError("missing_sheet_headers")
+        return rows[0]
+
+    def profiles(self, name, index):
+        letter = column(index + 1)
+        result = set()
+        for row in self.values(name, f"{letter}2:{letter}", render="FORMULA"):
+            if not row or (isinstance(row[0], str) and not row[0].strip()):
+                continue
+            profile = profile_in_cell(row[0])
+            if not profile:
+                raise SheetsError("unrecognized_instagram_cell")
+            result.add(profile)
+        return result
+
+    def snapshot(self):
+        metadata = self.request("", {"fields": "sheets(properties(title))"})
+        titles = [item["properties"]["title"] for item in metadata["sheets"]]
+        if len(titles) != 2 or TARGET not in titles:
+            raise SheetsError("unexpected_sheet_tabs")
+        other = next(title for title in titles if title != TARGET)
+
+        self.target_header = self.header(TARGET)
+        if any(self.target_header.count(header) != 1 for header in self.headers.values()):
+            raise SheetsError("target_headers_mismatch")
+        other_header = self.header(other)
+        if other_header.count(self.other_header) != 1:
+            raise SheetsError("other_headers_mismatch")
+
+        target_index = self.target_header.index(self.headers["instagram_url"])
+        target_profiles = self.profiles(TARGET, target_index)
+        other_profiles = self.profiles(other, other_header.index(self.other_header))
+        return target_profiles, target_profiles | other_profiles
+
+    def append_and_verify(self, records):
+        fields = {header: field for field, header in self.headers.items()}
+        rows = [[record.get(fields.get(header), "") for header in self.target_header]
+                for record in records]
+        last_column = column(len(self.target_header))
+        path = "/values/" + quote(tab_range(TARGET, f"A1:{last_column}"), safe="") + ":append"
+        result = self.request(
+            path,
+            {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+            {"values": rows},
+        )
+        updates = result["updates"]
+        match = re.fullmatch(rf"(?:'{TARGET}'|{TARGET})!A(\d+):[A-Z]+(\d+)",
+                             updates.get("updatedRange", ""))
+        if not match or updates.get("updatedRows") != len(rows):
+            raise SheetsError("unexpected_append_response")
+        start, end = map(int, match.groups())
+        if start < 2 or end - start + 1 != len(rows):
+            raise SheetsError("unexpected_append_response")
+        saved = self.values(TARGET, f"A{start}:{last_column}{end}")
+        if len(saved) != len(rows) or any(
+            row + [""] * (len(expected) - len(row)) != expected
+            for row, expected in zip(saved, rows)
+        ):
+            raise SheetsError("readback_mismatch")
+        return len(saved)

@@ -1,14 +1,17 @@
 # Color Hunter — Designer Agent
 
-## Goal
-Build a verified directory of up to 50,000 interior designers. Prioritize Instagram. Target 100–150 new records per hour only when permitted source capacity supports it.
+## Цель
 
-## Rules
-- Use authorized sources and respect platform terms, rate limits and applicable privacy law. Do not bypass login, access restrictions or anti-bot controls.
-- Collect only publicly offered professional contact information relevant to interior design; never infer or fabricate missing details.
-- Require a verified Instagram profile URL for Instagram records. Deduplicate by normalized profile URL.
-- Record name, company, profile URL, follower count if available, public business email/phone, other professional links, source URL and verification date.
-- Leave unknown fields blank. Do not send messages or perform outreach.
-- Append only verified new records to the designated Google Sheets tab; preserve existing data and column order.
-- Never commit credentials or contact datasets to this public repository. Use encrypted secrets and least-privilege access.
-- Default to dry-run until source authorization, sheet schema and credentials are validated. Report actual inserted, skipped and failed counts; do not claim unverified progress.
+Собрать 50 000 уникальных анкет профессиональных дизайнеров интерьера с подтверждённым Instagram-профилем. Плановый ориентир — 50 новых анкет в час и 1200 в сутки при достаточном объёме разрешённых источников.
+
+## Источники и проверка
+
+- Использовать бесплатные разрешённые источники, включая официальные сайты студий и открытые профессиональные каталоги. Проверять условия использования, robots.txt и ограничения частоты запросов. Соблюдать применимое законодательство о приватности.
+- Принимать только профессиональные Instagram-профили дизайнеров интерьера. Подтверждать принадлежность профиля по проверенному источнику. Оставлять неизвестные поля пустыми.
+- Не обходить авторизацию, ограничения доступа и антибот-защиту. Не отправлять сообщения и не проводить рассылки.
+
+## Google Sheets и запуск
+
+- Использовать существующую авторизацию. Проверять дубли по нормализованному Instagram-адресу в обеих вкладках. Добавлять строки только во вкладку «Дизайнеры Instagram», сохраняя порядок колонок и существующие данные.
+- По умолчанию использовать пробный режим. В рабочем режиме проверять сохранённые строки повторным чтением и прекращать сбор при достижении 50 000 уникальных профилей в целевой вкладке.
+- В отчётах указывать фактические результаты и ошибки без контактных данных. Хранить секреты и наборы анкет вне публичного репозитория.

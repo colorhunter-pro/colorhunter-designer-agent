@@ -1,0 +1,56 @@
+name: Instagram designer directory
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      write:
+        description: Append verified profiles to the production spreadsheet
+        type: boolean
+        default: false
+
+concurrency:
+  group: instagram-designer-directory
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      WRITE: ${{ vars.INSTAGRAM_ENABLE_WRITES == 'true' && (github.event_name == 'schedule' || inputs.write == true) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
+          service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: ${{ env.WRITE == 'true' && 'https://www.googleapis.com/auth/spreadsheets' || 'https://www.googleapis.com/auth/spreadsheets.readonly' }}
+      - name: Verify candidates and report aggregate results
+        env:
+          SHEETS_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
+          OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
+          INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
+          INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
+          INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}
+          INSTAGRAM_REVIEWED_FEED_TOKEN: ${{ secrets.INSTAGRAM_REVIEWED_FEED_TOKEN }}
+        run: |
+          if [ "$WRITE" = true ]; then
+            python instagram_agent.py --write
+          else
+            python instagram_agent.py
+          fi
