@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import http.client
 import json
+import time
 import urllib.error
 from urllib.parse import urlencode
 
@@ -9,6 +10,9 @@ from collector import SourceError, read_url
 from wikidata_source import USER_AGENT
 
 ENDPOINT = "https://overpass-api.de/api/interpreter"
+ALTERNATE_ENDPOINT = "https://overpass.private.coffee/api/interpreter"
+ATTEMPTS = ((ENDPOINT, 0), (ENDPOINT, 2), (ALTERNATE_ENDPOINT, 5))
+
 # Rotate bounded urban bounding boxes daily. Values are south, west, north, east.
 REGIONS = (
     (55.55, 37.30, 55.95, 37.95),
@@ -19,6 +23,19 @@ REGIONS = (
 )
 
 
+def request_overpass(query):
+    suffix = "?" + urlencode({"data": query})
+    for index, (endpoint, delay) in enumerate(ATTEMPTS):
+        if delay:
+            time.sleep(delay)
+        try:
+            return read_url(endpoint + suffix, {"User-Agent": USER_AGENT, "Accept": "application/json"},
+                            max_body=512_000, content_type="application/json")
+        except urllib.error.HTTPError as error:
+            if error.code != 502 or index == len(ATTEMPTS) - 1:
+                raise SourceError(f"osm_http_{error.code}") from error
+
+
 def discover_studios():
     day = datetime.now(timezone.utc).date().toordinal()
     bbox = ",".join(map(str, REGIONS[day % len(REGIONS)]))
@@ -27,9 +44,7 @@ def discover_studios():
         f'nwr["craft"="interior_design"]({bbox}););out tags 100;'
     )
     try:
-        payload = read_url(ENDPOINT + "?" + urlencode({"data": query}),
-                           {"User-Agent": USER_AGENT, "Accept": "application/json"},
-                           max_body=512_000, content_type="application/json")
+        payload = request_overpass(query)
         data = json.loads(payload)
         if data.get("remark"):
             raise SourceError("osm_incomplete_response")
@@ -39,8 +54,6 @@ def discover_studios():
             "with_website": sum(bool(item.get("website") or item.get("contact:website")) for item in studios),
             "attribution": "© OpenStreetMap contributors (ODbL): https://www.openstreetmap.org/copyright",
         }
-    except urllib.error.HTTPError as error:
-        raise SourceError(f"osm_http_{error.code}") from error
     except (OSError, http.client.HTTPException) as error:
         raise SourceError("osm_network_error") from error
     except (ValueError, KeyError, TypeError, LookupError) as error:

@@ -107,6 +107,27 @@ class SheetsTests(unittest.TestCase):
         self.assertEqual(body["values"], [self.expected_row + [""]])
         read.assert_called_once_with(TARGET, "A4:F4")
 
+    def test_readback_accepts_null_cells_and_missing_trailing_cells(self):
+        self.sheets.target_header = self.header
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:F4", "updatedRows": 1}}
+        saved = self.expected_row.copy()
+        saved[1] = None
+        with patch.object(self.sheets, "request", return_value=response):
+            with patch.object(self.sheets, "values", return_value=[saved]):
+                self.assertEqual(self.sheets.append_and_verify([RECORD]), 1)
+
+    def test_readback_rejects_nonempty_value_in_blank_cell(self):
+        self.sheets.target_header = self.header
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:F4", "updatedRows": 1}}
+        for value in (0, False, " "):
+            with self.subTest(value=value):
+                saved = self.expected_row.copy()
+                saved[1] = value
+                with patch.object(self.sheets, "request", return_value=response):
+                    with patch.object(self.sheets, "values", return_value=[saved]):
+                        with self.assertRaisesRegex(SheetsError, "readback_mismatch"):
+                            self.sheets.append_and_verify([RECORD])
+
     def test_production_header_mapping_writes_handle_url_source_and_date(self):
         sheets = Sheets("test_workbook", "test_token", DEFAULT_HEADERS, "Instagram")
         sheets.target_header = [
