@@ -13,6 +13,7 @@ from osm_source import REGIONS
 
 RELEASE = "2026-11-18.0"
 PAGE_SIZE = 12
+CANDIDATE_PREFIX = "overture-candidate-v1:"
 ATTRIBUTION = "Overture Maps Foundation, Places (CDLA-Permissive-2.0 / Apache-2.0): https://docs.overturemaps.org/guides/places/"
 
 
@@ -40,7 +41,7 @@ def assets(release, bounds):
         return list(filter(None, pool.map(match, items)))
 
 
-def query(release, region, last_id):
+def query(release, region, last_id, discovery=False):
     import duckdb
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
@@ -55,23 +56,27 @@ def query(release, region, last_id):
         db.execute("LOAD httpfs")
         db.execute("SET http_timeout = 15")
         db.execute("SET http_retries = 1")
-        return db.execute("""
-            SELECT id, websites
+        fields = "id, names.primary, websites, socials" if discovery else "id, websites"
+        links = "(len(websites) > 0 OR len(socials) > 0)" if discovery else "len(websites) > 0"
+        return db.execute(f"""
+            SELECT {fields}
             FROM read_parquet(?, hive_partitioning = true)
             WHERE bbox.xmin >= ? AND bbox.xmax <= ?
               AND bbox.ymin >= ? AND bbox.ymax <= ?
               AND (taxonomy.primary = 'interior_design'
                    OR list_contains(taxonomy.alternates, 'interior_design'))
-              AND len(websites) > 0 AND id > ?
+              AND {links} AND id > ?
             ORDER BY id LIMIT ?
         """, [paths, west, east, south, north, last_id, PAGE_SIZE]).fetchall()
 
 
-def fetch_page(release, region, last_id):
+def fetch_page(release, region, last_id, *, discovery=False):
+    args = [sys.executable, __file__, release, str(region), last_id]
+    if discovery:
+        args.append("--discovery")
     try:
         process = subprocess.run(
-            [sys.executable, __file__, release, str(region), last_id],
-            capture_output=True, check=True, timeout=100,
+            args, capture_output=True, check=True, timeout=100,
         )
         return json.loads(process.stdout)
     except (subprocess.SubprocessError, OSError, ValueError):
@@ -88,16 +93,67 @@ def approved_url(url, hosts):
     return None
 
 
+def public_links(values):
+    links = {}
+    for value in values or []:
+        if not isinstance(value, str) or len(value) > 2048:
+            continue
+        try:
+            parts = urlsplit(value)
+            if parts.scheme in {"http", "https"} and parts.hostname and parts.username is None:
+                links[value] = None
+        except ValueError:
+            continue
+    return list(links)
+
+
+def discover_candidates(state, release, report):
+    cursor_key = f"overture-discovery-v1:{release}"
+    region, last_id = state.entries.get(cursor_key, [0, ""])
+    metrics = report["overture"] = {
+        "attribution": ATTRIBUTION, "status": "discovery_only", "leads": 0,
+        "new_candidates": 0, "existing_candidates": 0, "cursor_advanced": False,
+    }
+    if region >= len(REGIONS):
+        metrics["status"] = "exhausted"
+    else:
+        rows = fetch_page(release, region, last_id, discovery=True)
+        metrics["leads"] = len(rows)
+        for place_id, name, websites, socials in rows:
+            key = CANDIDATE_PREFIX + place_id
+            if key in state.entries:
+                metrics["existing_candidates"] += 1
+                continue
+            state.put(key, {
+                "place_id": place_id, "release": release, "name": name,
+                "websites": public_links(websites), "socials": public_links(socials),
+                "verification_status": "pending",
+            })
+            metrics["new_candidates"] += 1
+        # Persist every candidate before moving the cursor. A replay skips stored IDs.
+        state.flush()
+        next_cursor = [region + 1, ""] if len(rows) < PAGE_SIZE else [region, rows[-1][0]]
+        state.put(cursor_key, next_cursor)
+        state.flush()
+        metrics["cursor_advanced"] = state.write
+    candidates = [value for key, value in state.entries.items() if key.startswith(CANDIDATE_PREFIX)]
+    metrics["candidates_total"] = len(candidates)
+    metrics["candidates_confirmed"] = sum(row["verification_status"] == "confirmed" for row in candidates)
+
+
 def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit):
     release = environ.get("INSTAGRAM_OVERTURE_RELEASE") or RELEASE
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
         raise SourceError("overture_invalid_release")
+    if not hosts:
+        discover_candidates(state, release, report)
+        return
     policy = hashlib.sha256(" ".join(sorted(hosts)).encode()).hexdigest()
     cursor_key = f"overture-v1:{release}:{policy}"
     region, last_id = state.entries.get(cursor_key, [0, ""])
     metrics = report["overture"] = {"attribution": ATTRIBUTION, "leads": 0, "verified": 0, "rejected": Counter()}
-    if not hosts or region >= len(REGIONS):
-        metrics["status"] = "no_approved_domains" if not hosts else "exhausted"
+    if region >= len(REGIONS):
+        metrics["status"] = "exhausted"
         return
     page_key = cursor_key + ":page"
     saved = state.entries.get(page_key)
@@ -154,4 +210,4 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
 
 
 if __name__ == "__main__":
-    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3])))
+    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3], "--discovery" in sys.argv[4:])))

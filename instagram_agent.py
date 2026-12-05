@@ -11,7 +11,7 @@ import urllib.error
 from urllib.parse import urlsplit
 
 from checkpoint import Checkpoint
-from overture_source import collect as collect_overture
+from overture_source import CANDIDATE_PREFIX, collect as collect_overture
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
 from tavily_source import check_scheduled_quota, discover_portfolios
@@ -125,7 +125,7 @@ def reviewed_candidate(raw):
     return candidate
 
 
-def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None, verify=None):
+def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None, verify=None, on_manual_review=None):
     verify = verify or collector.verify
     records = []
     if deadline is None:
@@ -137,6 +137,8 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
         if candidate is None:
             report["invalid"] += 1
             continue
+        if on_manual_review and "verified_at" in candidate:
+            on_manual_review(raw.get("overture_place_id"), candidate)
         match = seen.match(candidate)
         if match in {"duplicate_instagram", "duplicate_name"}:
             report["duplicate"] += 1
@@ -286,13 +288,27 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
                             and time.monotonic() < deadline, commit=flush)
         except SourceError as error:
             report["source_errors"][str(error)] += 1
+    def record_manual_review(place_id, candidate):
+        if not isinstance(place_id, str):
+            return
+        key = CANDIDATE_PREFIX + place_id
+        lead = state.entries.get(key)
+        if lead is None or lead["verification_status"] == "confirmed":
+            return
+        state.put(key, {**lead, "verification_status": "confirmed",
+                        "verification_evidence": candidate})
+        metrics = report.get("overture", {})
+        if "candidates_confirmed" in metrics:
+            metrics["candidates_confirmed"] += 1
+
     before_batch = report["verified"], report["duplicate"]
     discovery_errors = sum(report["source_errors"].values())
     for start in range(0, len(batch), CANDIDATE_BATCH_SIZE):
         if report["goal_reached"] or report["verified"] >= limit or time.monotonic() >= deadline:
             break
         select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, limit - report["verified"], report,
-               deadline=deadline, on_verified=on_verified, verify=verify)
+               deadline=deadline, on_verified=on_verified, verify=verify,
+               on_manual_review=record_manual_review if state else None)
         flush()
     report["unprocessed"] = len(batch) - (
         report["verified"] - before_batch[0] + report["duplicate"] - before_batch[1] + report["invalid"] + sum(report["source_errors"].values())
