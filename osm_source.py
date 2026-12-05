@@ -9,9 +9,9 @@ from urllib.parse import urlencode
 from collector import SourceError, read_url
 from wikidata_source import USER_AGENT
 
-ENDPOINT = "https://overpass-api.de/api/interpreter"
+ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
+ASIA_ENDPOINT = "https://ovp.dresel.systems/api-as/interpreter"
 ALTERNATE_ENDPOINT = "https://overpass.private.coffee/api/interpreter"
-ATTEMPTS = ((ENDPOINT, 0), (ENDPOINT, 2), (ALTERNATE_ENDPOINT, 5))
 
 # Rotate bounded urban bounding boxes daily. Values are south, west, north, east.
 REGIONS = (
@@ -23,28 +23,31 @@ REGIONS = (
 )
 
 
-def request_overpass(query):
+def request_overpass(query, endpoint):
     suffix = "?" + urlencode({"data": query})
-    for index, (endpoint, delay) in enumerate(ATTEMPTS):
+    attempts = ((endpoint, 0), (endpoint, 2), (ALTERNATE_ENDPOINT, 5))
+    for index, (server, delay) in enumerate(attempts):
         if delay:
             time.sleep(delay)
         try:
-            return read_url(endpoint + suffix, {"User-Agent": USER_AGENT, "Accept": "application/json"},
+            return read_url(server + suffix, {"User-Agent": USER_AGENT, "Accept": "application/json"},
                             max_body=512_000, content_type="application/json")
         except urllib.error.HTTPError as error:
-            if error.code != 502 or index == len(ATTEMPTS) - 1:
+            if error.code != 502 or index == len(attempts) - 1:
                 raise SourceError(f"osm_http_{error.code}") from error
 
 
 def discover_studios():
     day = datetime.now(timezone.utc).date().toordinal()
-    bbox = ",".join(map(str, REGIONS[day % len(REGIONS)]))
+    region = REGIONS[day % len(REGIONS)]
+    endpoint = ASIA_ENDPOINT if region[1] >= 60 else ENDPOINT
+    bbox = ",".join(map(str, region))
     query = (
         f'[out:json][timeout:10];(nwr["office"="interior_design"]({bbox});'
         f'nwr["craft"="interior_design"]({bbox}););out tags 100;'
     )
     try:
-        payload = request_overpass(query)
+        payload = request_overpass(query, endpoint)
         data = json.loads(payload)
         if data.get("remark"):
             raise SourceError("osm_incomplete_response")

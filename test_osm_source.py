@@ -3,7 +3,7 @@ from unittest.mock import call, patch
 from urllib.error import HTTPError
 
 from collector import SourceError
-from osm_source import ALTERNATE_ENDPOINT, ENDPOINT, discover_studios
+from osm_source import ALTERNATE_ENDPOINT, ENDPOINT, discover_studios, request_overpass
 
 
 class OverpassTests(unittest.TestCase):
@@ -11,7 +11,7 @@ class OverpassTests(unittest.TestCase):
         error = HTTPError(ENDPOINT, 502, "Bad Gateway", None, None)
         with patch("osm_source.read_url", side_effect=[error, error, '{"elements":[]}']) as request:
             with patch("osm_source.time.sleep") as wait:
-                self.assertEqual(discover_studios()["studio_leads"], 0)
+                self.assertEqual(request_overpass("bounded query", ENDPOINT), '{"elements":[]}')
         self.assertEqual(wait.call_args_list, [call(2), call(5)])
         urls = [item.args[0] for item in request.call_args_list]
         self.assertEqual(urls[0], urls[1])
