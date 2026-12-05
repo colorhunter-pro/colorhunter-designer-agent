@@ -8,6 +8,10 @@ on:
         description: Append verified profiles to the production spreadsheet
         type: boolean
         default: false
+      limit:
+        description: Maximum verified profiles for this run (1–50)
+        type: number
+        default: 50
 
 concurrency:
   group: instagram-designer-directory
@@ -23,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
+      RUN_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.limit || 50 }}
       WRITE: ${{ vars.INSTAGRAM_ENABLE_WRITES == 'true' && (github.event_name == 'schedule' || inputs.write == true) }}
     steps:
       - uses: actions/checkout@v4
@@ -50,7 +55,7 @@ jobs:
           INSTAGRAM_REVIEWED_FEED_TOKEN: ${{ secrets.INSTAGRAM_REVIEWED_FEED_TOKEN }}
         run: |
           if [ "$WRITE" = true ]; then
-            python instagram_agent.py --write
+            python instagram_agent.py --limit "$RUN_LIMIT" --write
           else
-            python instagram_agent.py
+            python instagram_agent.py --limit "$RUN_LIMIT"
           fi

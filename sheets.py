@@ -8,8 +8,22 @@ from collector import opener
 from main import normalize_profile
 
 TARGET = "Дизайнеры Instagram"
+OTHER_TAB = "Дизайнеры России"
+DEFAULT_HEADERS = {
+    "name": "Имя и фамилия",
+    "company": "Компания / студия",
+    "email": "Email",
+    "phone": "Телефон",
+    "instagram_handle": "Instagram",
+    "other_links": "Другие соцсети",
+    "instagram_url": "Ссылка на профиль Instagram",
+    "followers": "Количество подписчиков Instagram",
+    "verified_at": "Дата проверки",
+    "source_url": "Примечания",
+}
+DEFAULT_OTHER_INSTAGRAM_HEADER = "Instagram"
 REQUIRED_FIELDS = {"name", "instagram_url", "source_url", "verified_at"}
-OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links"}
+OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links", "instagram_handle"}
 
 
 class SheetsError(Exception):
@@ -99,26 +113,30 @@ class Sheets:
     def snapshot(self):
         metadata = self.request("", {"fields": "sheets(properties(title))"})
         titles = [item["properties"]["title"] for item in metadata["sheets"]]
-        if len(titles) != 2 or TARGET not in titles:
+        if len(titles) != 2 or set(titles) != {TARGET, OTHER_TAB}:
             raise SheetsError("unexpected_sheet_tabs")
-        other = next(title for title in titles if title != TARGET)
-
         self.target_header = self.header(TARGET)
         if any(self.target_header.count(header) != 1 for header in self.headers.values()):
             raise SheetsError("target_headers_mismatch")
-        other_header = self.header(other)
+        other_header = self.header(OTHER_TAB)
         if other_header.count(self.other_header) != 1:
             raise SheetsError("other_headers_mismatch")
 
         target_index = self.target_header.index(self.headers["instagram_url"])
         target_profiles = self.profiles(TARGET, target_index)
-        other_profiles = self.profiles(other, other_header.index(self.other_header))
+        if "instagram_handle" in self.headers:
+            handle_index = self.target_header.index(self.headers["instagram_handle"])
+            target_profiles |= self.profiles(TARGET, handle_index)
+        other_profiles = self.profiles(OTHER_TAB, other_header.index(self.other_header))
         return target_profiles, target_profiles | other_profiles
 
     def append_and_verify(self, records):
         fields = {header: field for field, header in self.headers.items()}
-        rows = [[record.get(fields.get(header), "") for header in self.target_header]
-                for record in records]
+        rows = []
+        for record in records:
+            handle = "@" + record["instagram_url"].rstrip("/").rsplit("/", 1)[-1]
+            values = {**record, "instagram_handle": handle}
+            rows.append([values.get(fields.get(header), "") for header in self.target_header])
         last_column = column(len(self.target_header))
         path = "/values/" + quote(tab_range(TARGET, f"A1:{last_column}"), safe="") + ":append"
         result = self.request(

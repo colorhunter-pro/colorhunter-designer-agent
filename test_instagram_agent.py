@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import instagram_agent
 from collector import Collector, SourceError
-from sheets import Sheets, SheetsError, TARGET
+from sheets import DEFAULT_HEADERS, OTHER_TAB, Sheets, SheetsError, TARGET
 
 PROFILE = "https://www.instagram.com/example_designer/"
 OTHER_PROFILE = "https://www.instagram.com/example_other/"
@@ -76,7 +76,7 @@ class SheetsTests(unittest.TestCase):
         self.expected_row = ["Example Designer", "", PROFILE, SOURCE, "2026-01-01"]
 
     def test_reads_both_tabs_and_deduplicates_old_formats(self):
-        metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, "Legacy")]}
+        metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
         with patch.object(self.sheets, "request", return_value=metadata):
             with patch.object(self.sheets, "values", side_effect=[
                 [self.header], [["IG"]],
@@ -86,7 +86,7 @@ class SheetsTests(unittest.TestCase):
                 target, all_profiles = self.sheets.snapshot()
         self.assertEqual(target, {PROFILE})
         self.assertEqual(all_profiles, {PROFILE, OTHER_PROFILE})
-        values.assert_any_call("Legacy", "A2:A", render="FORMULA")
+        values.assert_any_call(OTHER_TAB, "A2:A", render="FORMULA")
 
     def test_unreadable_existing_link_fails_closed(self):
         with patch.object(self.sheets, "values", return_value=[["link label"]]):
@@ -105,6 +105,40 @@ class SheetsTests(unittest.TestCase):
         self.assertEqual(options, {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
         self.assertEqual(body["values"], [self.expected_row])
         read.assert_called_once_with(TARGET, "A4:E4")
+
+    def test_production_header_mapping_writes_handle_url_source_and_date(self):
+        sheets = Sheets("test_workbook", "test_token", DEFAULT_HEADERS, "Instagram")
+        sheets.target_header = [
+            "Имя и фамилия", "Компания / студия", "Email", "Телефон", "Telegram", "MAX",
+            "WhatsApp", "ВКонтакте", "Instagram", "Другие соцсети", "Сайт", "Город",
+            "Адрес", "Специализация", "Услуги", "Ссылка на профиль Instagram", "Портфолио",
+            "Количество подписчиков Instagram", "Количество публикаций Instagram",
+            "Стоимость услуг", "Опыт работы", "Дата проверки", "Примечания",
+            "Совпадение с INMYROOM", "Приглашение отправлено", "Дата обращения",
+            "Ответ дизайнера", "Статус сотрудничества",
+        ]
+        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:W4", "updatedRows": 1}}
+        with patch.object(sheets, "request", return_value=response) as append:
+            with patch.object(sheets, "values", side_effect=lambda *args: append.call_args.args[2]["values"]):
+                self.assertEqual(sheets.append_and_verify([RECORD]), 1)
+        row = append.call_args.args[2]["values"][0]
+        self.assertEqual({i + 1: value for i, value in enumerate(row) if value}, {
+            1: "Example Designer", 9: "@example_designer", 16: PROFILE,
+            22: "2026-01-01", 23: SOURCE,
+        })
+
+    def test_snapshot_merges_target_url_and_handle_columns(self):
+        mapping = {**HEADERS, "instagram_handle": "Instagram handle"}
+        sheets = Sheets("test_workbook", "test_token", mapping, "IG")
+        metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
+        with patch.object(sheets, "request", return_value=metadata):
+            with patch.object(sheets, "values", side_effect=[
+                [self.header + ["Instagram handle"]], [["IG"]],
+                [[PROFILE]], [["@example_other"]], [["https://instagram.com/legacy_only/"]],
+            ]):
+                target, all_profiles = sheets.snapshot()
+        self.assertEqual(target, {PROFILE, OTHER_PROFILE})
+        self.assertEqual(all_profiles, {PROFILE, OTHER_PROFILE, "https://www.instagram.com/legacy_only/"})
 
     def test_readback_mismatch_is_unconfirmed(self):
         self.sheets.target_header = self.header
