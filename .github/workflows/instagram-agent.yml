@@ -69,7 +69,7 @@ jobs:
           fi
 
   tavily:
-    if: (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tavily == true) || (github.ref == 'refs/heads/codex/instagram-designer-directory' && github.event_name == 'push' && github.run_attempt == 1)
+    if: github.ref == 'refs/heads/codex/instagram-designer-directory' && github.event_name == 'push' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -79,18 +79,53 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: google-github-actions/auth@v2
-        id: auth
-        with:
-          workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
-          service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/spreadsheets.readonly
-      - name: Search and compare without writing
+      - name: Run free Tavily pilot and encrypt private leads
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
-          SHEETS_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
-          INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
-          OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
-        run: python tavily_source.py
+        run: |
+          umask 077
+          cat > "$RUNNER_TEMP/tavily-pilot.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEKTCCApGgAwIBAgIUcn7jUFnYK8mObp+o6ohAf9pPXPUwDQYJKoZIhvcNAQEL
+          BQAwJDEiMCAGA1UEAwwZQ29sb3IgSHVudGVyIFRhdmlseSBwaWxvdDAeFw0yNjEy
+          MDUwNzM4NDZaFw0yNjEyMDYwNzM4NDZaMCQxIjAgBgNVBAMMGUNvbG9yIEh1bnRl
+          ciBUYXZpbHkgcGlsb3QwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCM
+          LNdjf7gjloo+/1JOQZ6WXdqx+zpKs23NHIuHVJboxQY2rq5rRY5mwcbT+No8rkgU
+          LbzrZ66+kXem1rdallJonVthO/jl6+HCI30nUNg+s5576a+f7VORrzF4zA5/Q6xM
+          bYQOCpOrXQk5vNyXpDaFFApIYq66xXeBcZWk/kOSD0BXj+iUgx9sCqmcq9+VIeeC
+          p7H73ha94rVikKtZ/x0Urk2DoWTIgHO3YYaMJ7+YoOFzpPo8hiivf1OzTAD645vw
+          b7BRcolvNHwljSaT2uH6eWvyZGzUqcZxoy2TB/NxLe2u2Avy9PcfWjuHnsWXgFyM
+          xpMivwEAtRx/L3Txmmdopa3JTvR2Q6fxy5vv/ruh4A3zb5qptwQhpG6V3GccXtod
+          KxLS5oaffx/Ol693xV6uZfVxWcPoEn/NK0mewXP49m/ogjTwQrxSP8PSqttQ+Wo4
+          AIAsvuC9J6ZPmEUuLZOW99QvoD3SA/EWHKu7GqJBOahdZnzK6wOC1EFPkJeQmZMC
+          AwEAAaNTMFEwHQYDVR0OBBYEFMsaC480HMhEFAFwvJj3kvapYLAvMB8GA1UdIwQY
+          MBaAFMsaC480HMhEFAFwvJj3kvapYLAvMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+          hvcNAQELBQADggGBACXwgwoq6aCS73tYrh3wxm2dMRzkKySYEPaTxFioy+jUZ+FP
+          yeQS9+7hOYxkiqlG/zlnNC65zWLG2TWUoYKLWF4HIFGUtwCjSr4oet8hSna5Nkmr
+          2Axx7d9HAlivLMrIxbWPHFFp5o2smpBTgPVfuiPxem3uC3L0EQxnGs2SKA2ngfF1
+          pd18kesFT88Za13w/PaHzOXyZ3/qd8BDkZ87E0C1WmO/Xa/+tlRi83bjkjk51AQR
+          Duhm2BTpdHYVXD3/WsNKrOXy30fPJPCuu6YFBG18tvwSMm5a86YNiqFWStdxL2zc
+          GiyfXrHm9emgMCqejKHW6sGftryJXlOYFtsfPve/m+CObhLtxNOOrnS4rzdpgpvf
+          7N18dSbmPp+pBR/pEa63gdhQPkTTfu3cO4Utvw+VlQvoKgA4ecKVLABMTTQCEySz
+          r1dVknFc76gY29noz9nY5n2CsBreKa7fjcQuGxp3/Y+kp4mk0MYZj+GhVRd8ts7b
+          aM004tT2SLPpPYiglA==
+          -----END CERTIFICATE-----
+          CERT
+          python - <<'PY'
+          import base64, json, os, subprocess
+          from tavily_source import SourceError, discover
+          report = dict.fromkeys(("attempted", "completed", "reported_credits", "usage_responses", "results"), 0)
+          try:
+              leads = discover(os.environ, report)
+          except (SourceError, KeyError, TypeError, ValueError) as error:
+              report["error"] = str(error) if isinstance(error, SourceError) else "invalid_response"
+              leads = {}
+          print("TAVILY_PILOT_REPORT " + json.dumps(report, sort_keys=True))
+          if leads:
+              sealed = subprocess.run(
+                  ["openssl", "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER",
+                   os.path.join(os.environ["RUNNER_TEMP"], "tavily-pilot.pem")],
+                  input=json.dumps(leads).encode(), capture_output=True, check=True,
+              )
+              print("TAVILY_ENCRYPTED " + base64.b64encode(sealed.stdout).decode())
+          PY

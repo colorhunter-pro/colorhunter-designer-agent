@@ -79,9 +79,6 @@ def compare(candidates, identities, target_profiles, report):
 
 
 def pilot(environ, report):
-    token = environ.get("TAVILY_API_KEY")
-    if not token:
-        raise SourceError("missing_tavily_secret")
     sheets = Sheets(
         environ.get("SPREADSHEET_ID", ""),
         environ.get("SHEETS_ACCESS_TOKEN", ""),
@@ -90,6 +87,14 @@ def pilot(environ, report):
     )
     target_profiles, identities = sheets.snapshot()
     report["checked_both_tabs"] = True
+    candidates = discover(environ, report)
+    compare(candidates, identities, target_profiles, report)
+
+
+def discover(environ, report):
+    token = environ.get("TAVILY_API_KEY")
+    if not token:
+        raise SourceError("missing_tavily_secret")
     require_free_quota(request(token, "usage"))
     report["free_plan_verified"] = True
     candidates = {}
@@ -118,7 +123,7 @@ def pilot(environ, report):
                 profile = record["instagram_url"]
                 if profile not in candidates or record["name"]:
                     candidates[profile] = record
-    compare(candidates, identities, target_profiles, report)
+    return candidates
 
 
 def main():
