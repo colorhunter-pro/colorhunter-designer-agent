@@ -214,15 +214,15 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["inserted"], 1)
         self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 1)
 
-    def test_hourly_limit(self):
+    def test_default_hourly_target(self):
         batch = [{**CANDIDATE, "name": f"Designer {i}", "instagram_url": f"https://instagram.com/example_{i}"}
                  for i in range(55)]
         report, _, sheets, _ = self.execute([(set(), set())] * 12, batch, write=True)
-        self.assertEqual(report["inserted"], 50)
-        self.assertEqual(report["unprocessed"], 5)
+        self.assertEqual(report["inserted"], 10)
+        self.assertEqual(report["unprocessed"], 45)
         sizes = [len(item.args[0]) for item in sheets.append_and_verify.call_args_list]
         self.assertEqual(sizes[0], 1)
-        self.assertEqual(sum(sizes), 50)
+        self.assertEqual(sum(sizes), 10)
         self.assertLessEqual(max(sizes), instagram_agent.WRITE_BATCH_SIZE)
 
     def test_rechecks_both_tabs_before_write(self):

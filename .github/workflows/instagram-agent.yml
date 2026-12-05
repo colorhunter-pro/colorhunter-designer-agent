@@ -15,7 +15,7 @@ on:
       limit:
         description: Maximum verified profiles for this run (1–50)
         type: number
-        default: 50
+        default: 10
 
 concurrency:
   group: instagram-designer-directory
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
-      RUN_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.limit || 50 }}
+      RUN_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.limit || 10 }}
       OVERTURE_STATE: ${{ secrets.INSTAGRAM_STATE_SPREADSHEET_ID }}
       WRITE: ${{ vars.INSTAGRAM_ENABLE_WRITES != 'false' && (github.event_name == 'schedule' || inputs.write == true) }}
     steps:
