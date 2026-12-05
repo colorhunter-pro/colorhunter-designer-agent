@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from collector import Collector
-from overture_source import RELEASE, collect
+from overture_source import CANDIDATE_PREFIX, PAGE_SIZE, RELEASE, collect
 
 
 class OvertureTests(unittest.TestCase):
@@ -39,6 +39,39 @@ class OvertureTests(unittest.TestCase):
         fetch.assert_called_once_with(RELEASE, 0, "")
         self.assertEqual(verify.call_args.args[0]["source_url"], "https://studio.example/b")
         self.assertEqual(commit.call_count, 2)
+
+    def test_discovery_persists_leads_before_cursor_and_skips_known_ids(self):
+        state = Mock(write=True)
+        cursor = f"overture-discovery-v1:{RELEASE}"
+        persisted = {}
+        state.entries = {}
+        state.put.side_effect = state.entries.__setitem__
+        snapshots = []
+        state.flush.side_effect = lambda: snapshots.append(dict(state.entries))
+        rows = [
+            [f"{i:03}", "Studio", [], ["https://www.instagram.com/example/", "javascript:alert(1)"]]
+            for i in range(PAGE_SIZE)
+        ]
+        verify = Mock()
+        accept = Mock()
+        report = {}
+        with patch("overture_source.fetch_page", side_effect=[rows, [rows[0]]]) as fetch:
+            collect({}, state, set(), verify, accept, report, keep_going=lambda: True, commit=Mock())
+            self.assertEqual(report["overture"]["new_candidates"], PAGE_SIZE)
+            persisted.update(snapshots[-1])
+            state.entries = persisted
+            collect({}, state, set(), verify, accept, report, keep_going=lambda: True, commit=Mock())
+        self.assertNotIn(cursor, snapshots[0])
+        self.assertEqual(snapshots[1][cursor], [0, rows[-1][0]])
+        fetch.assert_called_with(RELEASE, 0, rows[-1][0], discovery=True)
+        self.assertEqual(report["overture"]["new_candidates"], 0)
+        self.assertEqual(report["overture"]["existing_candidates"], 1)
+        self.assertEqual(report["overture"]["candidates_total"], PAGE_SIZE)
+        lead = state.entries[CANDIDATE_PREFIX + "000"]
+        self.assertEqual(lead["socials"], ["https://www.instagram.com/example/"])
+        self.assertEqual(lead["verification_status"], "pending")
+        verify.assert_not_called()
+        accept.assert_not_called()
 
 
 if __name__ == "__main__":
