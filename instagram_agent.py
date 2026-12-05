@@ -19,6 +19,8 @@ from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, Shee
 
 GOAL = 50_000
 HOURLY_LIMIT = 50
+CANDIDATE_BATCH_SIZE = 50
+WRITE_BATCH_SIZE = 5
 MAX_CANDIDATES = 200
 SOURCE_BUDGET_SECONDS = 40 * 60
 SOURCE_TYPES = {"studio", "directory"}
@@ -121,9 +123,10 @@ def reviewed_candidate(raw):
     return candidate
 
 
-def select(batch, collector, seen, limit, report):
+def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None):
     records = []
-    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
+    if deadline is None:
+        deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for raw in batch:
         if len(records) >= limit or time.monotonic() >= deadline:
             break
@@ -156,11 +159,15 @@ def select(batch, collector, seen, limit, report):
             report["identity_checks"][match] += 1
         records.append(verified)
         seen.add(verified["name"], verified.get("company"), verified["instagram_url"])
+        if on_verified:
+            on_verified(verified)
+            if report["goal_reached"]:
+                break
     return records
 
 
 
-def supplement_with_tavily(environ, collector, seen, limit, report):
+def supplement_with_tavily(environ, collector, seen, limit, report, *, on_verified=None):
     metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
     report["tavily"] = metrics
     try:
@@ -192,7 +199,11 @@ def supplement_with_tavily(environ, collector, seen, limit, report):
             continue
         records.append(verified)
         seen.add(verified["name"], None, verified["instagram_url"])
-    metrics["verified"] = len(records)
+        metrics["verified"] = len(records)
+        if on_verified:
+            on_verified(verified)
+            if report["goal_reached"]:
+                break
     return records
 
 
@@ -211,25 +222,50 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
         return
     batch, collector = reviewed_batch(environ, report)
     discovery_errors = sum(report["source_errors"].values())
-    records = select(batch, collector, existing, limit, report)
+    pending = []
+    last_flush = time.monotonic()
+
+    def flush():
+        nonlocal last_flush
+        if not pending or report["goal_reached"]:
+            return
+        target_profiles, live_index = sheets.snapshot()
+        fresh = [
+            record for record in pending
+            if live_index.match(record) not in {"duplicate_instagram", "duplicate_name"}
+        ]
+        report["duplicate_before_write"] = report.get("duplicate_before_write", 0) + len(pending) - len(fresh)
+        rows = fresh[:max(0, GOAL - len(target_profiles))]
+        if rows:
+            # An ambiguous append stops this cycle; the next one re-reads both tabs.
+            report["write_status"] = "unconfirmed"
+            report["inserted"] += sheets.append_and_verify(rows)
+            report["write_status"] = "verified"
+        report["goal_reached"] = len(target_profiles) + len(rows) >= GOAL
+        pending.clear()
+        last_flush = time.monotonic()
+
+    def on_verified(record):
+        report["verified"] += 1
+        if write:
+            pending.append(record)
+            if report["verified"] == 1 or len(pending) >= WRITE_BATCH_SIZE or time.monotonic() - last_flush >= 20:
+                flush()
+
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
+    for start in range(0, len(batch), CANDIDATE_BATCH_SIZE):
+        if report["goal_reached"] or report["verified"] >= limit or time.monotonic() >= deadline:
+            break
+        select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, limit - report["verified"], report,
+               deadline=deadline, on_verified=on_verified)
+        flush()
     report["unprocessed"] = len(batch) - (
-        len(records) + report["duplicate"] + report["invalid"] + sum(report["source_errors"].values())
+        report["verified"] + report["duplicate"] + report["invalid"] + sum(report["source_errors"].values())
     ) + discovery_errors - report.get("unapproved_domain_skipped", 0)
-    if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true" and len(records) < limit:
-        records.extend(supplement_with_tavily(environ, collector, existing, limit - len(records), report))
-    report["verified"] = len(records)
-    if write and records:
-        target_profiles, existing = sheets.snapshot()
-        fresh = [record for record in records if existing.match(record) not in {"duplicate_instagram", "duplicate_name"}]
-        report["duplicate_before_write"] = len(records) - len(fresh)
-        records = fresh[:max(0, GOAL - len(target_profiles))]
-        report["goal_reached"] = len(target_profiles) >= GOAL
-    if write and records:
-        # Never retry an append in the same run. A new run first re-reads both tabs.
-        report["write_status"] = "unconfirmed"
-        report["inserted"] = sheets.append_and_verify(records)
-        report["write_status"] = "verified"
-        report["goal_reached"] = len(target_profiles) + report["inserted"] >= GOAL
+    if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true" and report["verified"] < limit and not report["goal_reached"]:
+        supplement_with_tavily(environ, collector, existing, limit - report["verified"], report,
+                               on_verified=on_verified)
+        flush()
 
 
 def main():
@@ -244,6 +280,7 @@ def main():
         "inserted": 0, "verified": 0, "invalid": 0, "duplicate": 0, "unprocessed": 0,
         "write_status": "not_attempted", "source_errors": Counter(), "identity_checks": Counter(),
     }
+    started = time.monotonic()
     try:
         run(os.environ, args.write, report, args.limit)
     except (SheetsError, SourceError) as error:
@@ -255,7 +292,14 @@ def main():
     except (ValueError, KeyError, TypeError, LookupError):
         report["error"] = "invalid_configuration_or_api_response"
     finally:
+        elapsed = max(time.monotonic() - started, 0.001)
+        report["elapsed_seconds"] = round(elapsed, 2)
+        report["verified_per_runtime_hour"] = round(report["verified"] * 3600 / elapsed, 2)
+        if "tavily" in report:
+            tavily = report["tavily"]
+            tavily["verified_per_query"] = round(tavily["verified"] / tavily["completed"], 3) if tavily["completed"] else None
         if report["write_status"] == "unconfirmed":
+            report["confirmed_before_unverified_write"] = report["inserted"]
             report["inserted"] = None
         print(json.dumps(report, sort_keys=True))
     return int("error" in report or bool(report["source_errors"]))

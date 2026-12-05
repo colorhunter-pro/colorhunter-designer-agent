@@ -78,16 +78,22 @@ class SheetsTests(unittest.TestCase):
 
     def test_reads_both_tabs_and_deduplicates_old_formats(self):
         metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
-        with patch.object(self.sheets, "request", return_value=metadata):
-            with patch.object(self.sheets, "values", side_effect=[
-                [self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]],
-                [["@EXAMPLE_DESIGNER"], [PROFILE]],
-                [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']], [], [],
-            ]) as values:
-                target, all_profiles = self.sheets.snapshot()
+        def response(*values):
+            return {"valueRanges": [{"values": rows} for rows in values]}
+        with patch.object(self.sheets, "request", side_effect=[
+            metadata,
+            response([self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]]),
+            response([["@EXAMPLE_DESIGNER"], [PROFILE]],
+                     [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']]),
+            response([], []),
+        ]) as request:
+            target, all_profiles = self.sheets.snapshot()
         self.assertEqual(target, {PROFILE})
         self.assertEqual(all_profiles.profiles, {PROFILE, OTHER_PROFILE})
-        values.assert_any_call(OTHER_TAB, "A2:A", render="FORMULA")
+        self.assertEqual(request.call_count, 4)
+        request.assert_any_call("/values:batchGet", {
+            "ranges": [f"'{TARGET}'!C2:C", f"'{OTHER_TAB}'!A2:A"], "valueRenderOption": "FORMULA",
+        })
 
     def test_unreadable_existing_link_fails_closed(self):
         with patch.object(self.sheets, "values", return_value=[["link label"]]):
@@ -154,9 +160,10 @@ class SheetsTests(unittest.TestCase):
         sheets = Sheets("test_workbook", "test_token", mapping, "IG")
         metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
         with patch.object(sheets, "request", return_value=metadata):
-            with patch.object(sheets, "values", side_effect=[
-                [self.header + ["Instagram handle"]], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]],
-                [[PROFILE]], [["@example_other"]], [["https://instagram.com/legacy_only/"]], [], [],
+            with patch.object(sheets, "batch_values", side_effect=[
+                [[self.header + ["Instagram handle"]], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]]],
+                [[[PROFILE]], [["@example_other"]], [["https://instagram.com/legacy_only/"]]],
+                [[], []],
             ]):
                 target, all_profiles = sheets.snapshot()
         self.assertEqual(target, {PROFILE, OTHER_PROFILE})
@@ -210,10 +217,13 @@ class RunTests(unittest.TestCase):
     def test_hourly_limit(self):
         batch = [{**CANDIDATE, "name": f"Designer {i}", "instagram_url": f"https://instagram.com/example_{i}"}
                  for i in range(55)]
-        report, _, sheets, _ = self.execute([(set(), set())] * 2, batch, write=True)
+        report, _, sheets, _ = self.execute([(set(), set())] * 12, batch, write=True)
         self.assertEqual(report["inserted"], 50)
         self.assertEqual(report["unprocessed"], 5)
-        self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 50)
+        sizes = [len(item.args[0]) for item in sheets.append_and_verify.call_args_list]
+        self.assertEqual(sizes[0], 1)
+        self.assertEqual(sum(sizes), 50)
+        self.assertLessEqual(max(sizes), instagram_agent.WRITE_BATCH_SIZE)
 
     def test_rechecks_both_tabs_before_write(self):
         report, _, sheets, _ = self.execute([(set(), set()), (set(), {PROFILE})], [CANDIDATE], write=True)
