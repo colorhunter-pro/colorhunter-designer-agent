@@ -10,6 +10,8 @@ import time
 import urllib.error
 from urllib.parse import urlsplit
 
+from checkpoint import Checkpoint
+from overture_source import collect as collect_overture
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
 from tavily_source import check_scheduled_quota, discover_portfolios
@@ -123,7 +125,8 @@ def reviewed_candidate(raw):
     return candidate
 
 
-def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None):
+def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None, verify=None):
+    verify = verify or collector.verify
     records = []
     if deadline is None:
         deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
@@ -143,7 +146,7 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
             if "verified_at" in candidate:
                 verified = candidate
             elif urlsplit(candidate["source_url"]).netloc.lower() in collector.allowed_hosts:
-                verified = collector.verify(candidate)
+                verified = verify(candidate)
             else:
                 report["unapproved_domain_skipped"] = report.get("unapproved_domain_skipped", 0) + 1
                 continue
@@ -167,7 +170,7 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
 
 
 
-def supplement_with_tavily(environ, collector, seen, limit, report, *, on_verified=None):
+def supplement_with_tavily(environ, collector, seen, limit, report, *, on_verified=None, verify=None):
     metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
     report["tavily"] = metrics
     try:
@@ -188,7 +191,7 @@ def supplement_with_tavily(environ, collector, seen, limit, report, *, on_verifi
         if len(records) >= limit or time.monotonic() >= deadline:
             break
         try:
-            verified = collector.verify(candidate, discover_profile=True)
+            verified = (verify or collector.verify)(candidate, discover_profile=True)
         except SourceError as error:
             report["source_errors"][str(error)] += 1
             continue
@@ -220,8 +223,17 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
     limit = min(row_limit, GOAL - len(target_profiles))
     if limit <= 0:
         return
+    state_id = environ.get("INSTAGRAM_STATE_SPREADSHEET_ID")
+    if state_id and state_id == environ.get("SPREADSHEET_ID"):
+        raise SheetsError("checkpoint_requires_separate_spreadsheet")
+    state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
     batch, collector = reviewed_batch(environ, report)
-    discovery_errors = sum(report["source_errors"].values())
+
+    def verify(candidate, **options):
+        if state:
+            return state.verify(collector, candidate, **options)
+        return collector.verify(candidate, **options)
+
     pending = []
     last_flush = time.monotonic()
 
@@ -229,6 +241,8 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
         nonlocal last_flush
         if not pending or report["goal_reached"]:
             return
+        if state:
+            state.flush()
         target_profiles, live_index = sheets.snapshot()
         fresh = [
             record for record in pending
@@ -253,19 +267,42 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
                 flush()
 
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
+    if state and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
+        def accept_overture(record):
+            match = existing.match(record)
+            if match in {"duplicate_instagram", "duplicate_name"}:
+                report["duplicate"] += 1
+                report["identity_checks"][match] += 1
+                return False
+            if match == "studio_match":
+                report["identity_checks"][match] += 1
+            existing.add(record["name"], record.get("company"), record["instagram_url"])
+            on_verified(record)
+            return True
+
+        try:
+            collect_overture(environ, state, collector.allowed_hosts, verify, accept_overture, report,
+                            keep_going=lambda: report["verified"] < limit and not report["goal_reached"]
+                            and time.monotonic() < deadline, commit=flush)
+        except SourceError as error:
+            report["source_errors"][str(error)] += 1
+    before_batch = report["verified"], report["duplicate"]
+    discovery_errors = sum(report["source_errors"].values())
     for start in range(0, len(batch), CANDIDATE_BATCH_SIZE):
         if report["goal_reached"] or report["verified"] >= limit or time.monotonic() >= deadline:
             break
         select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, limit - report["verified"], report,
-               deadline=deadline, on_verified=on_verified)
+               deadline=deadline, on_verified=on_verified, verify=verify)
         flush()
     report["unprocessed"] = len(batch) - (
-        report["verified"] + report["duplicate"] + report["invalid"] + sum(report["source_errors"].values())
+        report["verified"] - before_batch[0] + report["duplicate"] - before_batch[1] + report["invalid"] + sum(report["source_errors"].values())
     ) + discovery_errors - report.get("unapproved_domain_skipped", 0)
     if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true" and report["verified"] < limit and not report["goal_reached"]:
         supplement_with_tavily(environ, collector, existing, limit - report["verified"], report,
-                               on_verified=on_verified)
+                               on_verified=on_verified, verify=verify)
         flush()
+    if state:
+        state.flush()
 
 
 def main():

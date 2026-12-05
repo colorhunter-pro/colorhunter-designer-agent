@@ -1,5 +1,6 @@
 """Verify reviewed professional source pages against their linked Instagram profiles."""
 import http.client
+import json
 import re
 import time
 import urllib.error
@@ -44,22 +45,27 @@ class Page(HTMLParser):
         self.links = []
         self.words = []
         self.hidden = None
+        self.structured = []
 
     def handle_starttag(self, tag, attrs):
         if tag in {"script", "style", "template"} and self.hidden is None:
             self.hidden = tag
+            if tag == "script" and dict(attrs).get("type") == "application/ld+json":
+                self.hidden = "jsonld"
         if tag == "a" and self.hidden is None:
             href = dict(attrs).get("href")
             if href:
                 self.links.append(href)
 
     def handle_endtag(self, tag):
-        if tag == self.hidden:
+        if tag == self.hidden or (tag == "script" and self.hidden == "jsonld"):
             self.hidden = None
 
     def handle_data(self, data):
         if self.hidden is None:
             self.words.append(data)
+        elif self.hidden == "jsonld":
+            self.structured.append(data)
 
 
 def source_origin(url, allowed_hosts):
@@ -87,6 +93,32 @@ def conservative_denials(content):
 
 def words(value):
     return " ".join(re.findall(r"\w+", value.casefold()))
+
+
+def structured_person(scripts, profile):
+    names = set()
+    for script in scripts:
+        try:
+            root = json.loads(script)
+        except (ValueError, RecursionError):
+            continue
+        nodes = root if isinstance(root, list) else [root]
+        if isinstance(root, dict) and isinstance(root.get("@graph"), list):
+            nodes = root["@graph"]
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("@type") != "Person":
+                continue
+            name, job, links = (node.get(field) for field in ("name", "jobTitle", "sameAs"))
+            links = [links] if isinstance(links, str) else links
+            if (isinstance(name, str) and 2 <= len(words(name).split()) <= 5
+                    and isinstance(job, str)
+                    and re.search(r"interior designer|дизайнер интерьер", job.casefold())
+                    and isinstance(links, list)
+                    and profile in {normalize_profile(link) for link in links}):
+                names.add(name.strip())
+    if len(names) != 1:
+        raise SourceError("person_not_confirmed")
+    return names.pop()
 
 
 class Collector:
@@ -122,7 +154,7 @@ class Collector:
             raise rules
         return rules
 
-    def verify(self, candidate, *, discover_profile=False):
+    def verify(self, candidate, *, discover_profile=False, overture_person=False):
         url = candidate["source_url"]
         origin = source_origin(url, self.allowed_hosts)
         rules, denials = self.robots(origin)
@@ -153,12 +185,16 @@ class Collector:
                 continue
             if profile:
                 profiles.add(profile)
+        if overture_person:
+            if len(profiles) != 1:
+                raise SourceError("instagram_link_missing_or_ambiguous")
+            candidate = {**candidate, "name": structured_person(page.structured, next(iter(profiles)))}
         name = words(candidate["name"])
         page_words = f" {words(' '.join(page.words))} "
         if not name or f" {name} " not in page_words:
             raise SourceError("name_not_confirmed")
         if discover_profile:
-            if not re.search(r"дизайн(?:ер(?:а|ом|ы)?|а)? интерьер", page_words):
+            if not overture_person and not re.search(r"дизайн(?:ер(?:а|ом|ы)?|а)? интерьер", page_words):
                 raise SourceError("profession_not_confirmed")
             if len(profiles) != 1:
                 raise SourceError("instagram_link_missing_or_ambiguous")
