@@ -65,12 +65,18 @@ def search_payload(query, domains, max_results):
     }
 
 
-def discover_portfolios(environ, allowed_hosts, report, *, now=None):
-    """Find evidence pages; the collector establishes identity using their HTML."""
+def check_scheduled_quota(environ, report):
     token = environ.get("TAVILY_API_KEY")
     if not token:
         raise SourceError("missing_tavily_secret")
     require_free_quota(request(token, "usage"), 1)
+    report["free_plan_verified"] = True
+    return token
+
+
+def discover_portfolios(environ, allowed_hosts, report, *, now=None):
+    """Find evidence pages; the collector establishes identity using their HTML."""
+    token = check_scheduled_quota(environ, report)
     hour = int((now or datetime.now(timezone.utc)).timestamp()) // 3600
     city = CITIES[hour % len(CITIES)]
     term = PORTFOLIO_TERMS[(hour // len(CITIES)) % len(PORTFOLIO_TERMS)]

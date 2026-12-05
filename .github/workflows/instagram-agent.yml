@@ -57,7 +57,7 @@ jobs:
           INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
           OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
           INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA || 'true' }}
-          INSTAGRAM_ENABLE_TAVILY: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
+          INSTAGRAM_ENABLE_TAVILY: ${{ (github.event_name == 'schedule' || inputs.write == true) && 'true' || 'false' }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}

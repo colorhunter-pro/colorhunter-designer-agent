@@ -17,13 +17,17 @@ QUERY = """
 SELECT DISTINCT ?person ?name ?handle ?website WHERE {
   ?person wdt:P31 wd:Q5;
           wdt:P106 wd:Q2133309;
-          wdt:P2003 ?handle.
+          wdt:P2003 ?handle;
+          wdt:P856 ?website.
   { ?person wdt:P27 wd:Q159. }
   UNION
   { ?person wdt:P937/wdt:P17 wd:Q159. }
-  OPTIONAL { ?person wdt:P856 ?website. }
-  ?person rdfs:label ?name.
-  FILTER(LANG(?name) = "ru")
+  UNION
+  { ?person wdt:P937 wd:Q159. }
+  OPTIONAL { ?person rdfs:label ?russianName. FILTER(LANG(?russianName) = "ru") }
+  OPTIONAL { ?person rdfs:label ?englishName. FILTER(LANG(?englishName) = "en") }
+  BIND(COALESCE(?russianName, ?englishName) AS ?name)
+  FILTER(BOUND(?name))
 }
 ORDER BY ?person ?handle ?website
 LIMIT 200

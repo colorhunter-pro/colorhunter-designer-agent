@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
-from tavily_source import discover_portfolios
+from tavily_source import check_scheduled_quota, discover_portfolios
 from wikidata_source import discover
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
@@ -165,7 +165,19 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
     limit = min(row_limit, GOAL - len(target_profiles))
     if limit <= 0:
         return
-    batch, collector = reviewed_batch(environ, report)
+    try:
+        batch, collector = reviewed_batch(environ, report)
+    except SourceError as error:
+        if str(error) == "invalid_source_allowlist" and environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
+            metrics = {"attempted": 0, "completed": 0, "reported_credits": 0}
+            report["tavily"] = metrics
+            try:
+                check_scheduled_quota(environ, metrics)
+            except SourceError as quota_error:
+                metrics["error"] = str(quota_error)
+            except (ValueError, KeyError, TypeError, LookupError):
+                metrics["error"] = "tavily_invalid_response"
+        raise
     discovery_errors = sum(report["source_errors"].values())
     records = select(batch, collector, existing, limit, report)
     report["unprocessed"] = len(batch) - (
