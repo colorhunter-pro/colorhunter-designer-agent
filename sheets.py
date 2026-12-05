@@ -6,6 +6,7 @@ from urllib.parse import quote, urlencode
 
 from collector import opener
 from main import normalize_profile
+from identity import Identities
 
 TARGET = "Дизайнеры Instagram"
 OTHER_TAB = "Дизайнеры России"
@@ -22,6 +23,8 @@ DEFAULT_HEADERS = {
     "source_url": "Примечания",
 }
 DEFAULT_OTHER_INSTAGRAM_HEADER = "Instagram"
+OTHER_NAME = "Имя и фамилия дизайнера"
+OTHER_COMPANY = "Название компании или студии"
 REQUIRED_FIELDS = {"name", "instagram_url", "source_url", "verified_at"}
 OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links", "instagram_handle"}
 
@@ -110,6 +113,17 @@ class Sheets:
             result.add(profile)
         return result
 
+    def add_identities(self, index, title, headers, name, company):
+        if headers.count(name) != 1 or headers.count(company) != 1:
+            raise SheetsError("identity_headers_mismatch")
+        name_index, company_index = headers.index(name), headers.index(company)
+        start, end = sorted((name_index, company_index))
+        cells = f"{column(start + 1)}2:{column(end + 1)}"
+        for row in self.values(title, cells):
+            name_offset, company_offset = name_index - start, company_index - start
+            index.add(row[name_offset] if name_offset < len(row) else "",
+                      row[company_offset] if company_offset < len(row) else "")
+
     def snapshot(self):
         metadata = self.request("", {"fields": "sheets(properties(title))"})
         titles = [item["properties"]["title"] for item in metadata["sheets"]]
@@ -128,7 +142,11 @@ class Sheets:
             handle_index = self.target_header.index(self.headers["instagram_handle"])
             target_profiles |= self.profiles(TARGET, handle_index)
         other_profiles = self.profiles(OTHER_TAB, other_header.index(self.other_header))
-        return target_profiles, target_profiles | other_profiles
+        index = Identities(target_profiles | other_profiles)
+        self.add_identities(index, TARGET, self.target_header, self.headers["name"],
+                            self.headers.get("company", DEFAULT_HEADERS["company"]))
+        self.add_identities(index, OTHER_TAB, other_header, OTHER_NAME, OTHER_COMPANY)
+        return target_profiles, index
 
     def append_and_verify(self, records):
         fields = {header: field for field, header in self.headers.items()}

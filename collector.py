@@ -154,8 +154,13 @@ class Collector:
             if profile:
                 profiles.add(profile)
         name = words(candidate["name"])
-        if not name or f" {name} " not in f" {words(' '.join(page.words))} ":
+        page_words = f" {words(' '.join(page.words))} "
+        if not name or f" {name} " not in page_words:
             raise SourceError("name_not_confirmed")
         if profiles != {candidate["instagram_url"]}:
             raise SourceError("instagram_link_missing_or_ambiguous")
-        return {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
+        verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
+        company = words(verified.get("company", ""))
+        if not company or f" {company} " not in page_words:
+            verified.pop("company", None)
+        return verified

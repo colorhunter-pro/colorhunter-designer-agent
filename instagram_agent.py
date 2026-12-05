@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
+from wikidata_source import discover
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
 GOAL = 50_000
@@ -21,10 +22,11 @@ SOURCE_TYPES = {"studio", "directory"}
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 
 
-def reviewed_batch(environ):
+def reviewed_batch(environ, report=None):
     inline = environ.get("INSTAGRAM_REVIEWED_BATCH", "")
     feed = environ.get("INSTAGRAM_REVIEWED_FEED_URL", "")
-    if bool(inline) == bool(feed):
+    wikidata = environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true"
+    if (inline and feed) or (not inline and not feed and not wikidata):
         raise SourceError("configure_one_reviewed_source")
     if feed:
         url = urlsplit(feed)
@@ -33,14 +35,27 @@ def reviewed_batch(environ):
             raise SourceError("invalid_reviewed_feed")
         inline = read_url(feed, {"Authorization": "Bearer " + token},
                           max_body=512_000, content_type="application/json")
-    batch = json.loads(inline)
-    if not isinstance(batch, list) or not 1 <= len(batch) <= MAX_CANDIDATES:
+    batch = json.loads(inline) if inline else []
+    if not isinstance(batch, list) or len(batch) > MAX_CANDIDATES or (not batch and not wikidata):
         raise SourceError("invalid_reviewed_batch_size")
     hosts = set(environ.get("INSTAGRAM_ALLOWED_HOSTS", "").lower().split())
     if not hosts or hosts & INSTAGRAM_HOSTS or any(
         not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host) for host in hosts
     ):
         raise SourceError("invalid_source_allowlist")
+    if wikidata:
+        try:
+            discovered, counts = discover(hosts)
+        except SourceError as error:
+            if not batch or report is None:
+                raise
+            report["source_errors"][str(error)] += 1
+        else:
+            if report is not None:
+                report["wikidata"] = counts
+            # Reserve part of a mixed batch for open-data candidates.
+            take = min(len(discovered), MAX_CANDIDATES // 2 if batch else MAX_CANDIDATES)
+            batch = discovered[:take] + batch[:MAX_CANDIDATES - take]
     return batch, Collector(hosts)
 
 
@@ -63,11 +78,14 @@ def reviewed_candidate(raw):
             return None
     except ValueError:
         return None
-    return {"name": name.strip(), "source_url": url, "instagram_url": instagram}
+    candidate = {"name": name.strip(), "source_url": url, "instagram_url": instagram}
+    company = raw.get("company")
+    if isinstance(company, str) and company.strip():
+        candidate["company"] = company.strip()
+    return candidate
 
 
 def select(batch, collector, seen, limit, report):
-    seen = set(seen)
     records = []
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for raw in batch:
@@ -77,16 +95,25 @@ def select(batch, collector, seen, limit, report):
         if candidate is None:
             report["invalid"] += 1
             continue
-        profile = candidate["instagram_url"]
-        if profile in seen:
+        match = seen.match(candidate)
+        if match in {"duplicate_instagram", "duplicate_name"}:
             report["duplicate"] += 1
+            report["identity_checks"][match] += 1
             continue
         try:
-            records.append(collector.verify(candidate))
+            verified = collector.verify(candidate)
         except SourceError as error:
             report["source_errors"][str(error)] += 1
             continue
-        seen.add(profile)
+        match = seen.match(verified)
+        if match == "duplicate_name":
+            report["duplicate"] += 1
+            report["identity_checks"][match] += 1
+            continue
+        if match == "studio_match":
+            report["identity_checks"][match] += 1
+        records.append(verified)
+        seen.add(verified["name"], verified.get("company"), verified["instagram_url"])
     return records
 
 
@@ -103,15 +130,16 @@ def run(environ, write, report, row_limit=HOURLY_LIMIT):
     limit = min(row_limit, GOAL - len(target_profiles))
     if limit <= 0:
         return
-    batch, collector = reviewed_batch(environ)
+    batch, collector = reviewed_batch(environ, report)
+    discovery_errors = sum(report["source_errors"].values())
     records = select(batch, collector, existing, limit, report)
     report["verified"] = len(records)
     report["unprocessed"] = len(batch) - (
         len(records) + report["duplicate"] + report["invalid"] + sum(report["source_errors"].values())
-    )
+    ) + discovery_errors
     if write and records:
         target_profiles, existing = sheets.snapshot()
-        fresh = [record for record in records if record["instagram_url"] not in existing]
+        fresh = [record for record in records if existing.match(record) not in {"duplicate_instagram", "duplicate_name"}]
         report["duplicate_before_write"] = len(records) - len(fresh)
         records = fresh[:max(0, GOAL - len(target_profiles))]
         report["goal_reached"] = len(target_profiles) >= GOAL
@@ -133,7 +161,7 @@ def main():
     report = {
         "mode": "write" if args.write else "dry-run",
         "inserted": 0, "verified": 0, "invalid": 0, "duplicate": 0, "unprocessed": 0,
-        "write_status": "not_attempted", "source_errors": Counter(),
+        "write_status": "not_attempted", "source_errors": Counter(), "identity_checks": Counter(),
     }
     try:
         run(os.environ, args.write, report, args.limit)

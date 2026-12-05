@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
 import instagram_agent
+from identity import Identities
 from collector import Collector, SourceError
 from sheets import DEFAULT_HEADERS, OTHER_TAB, Sheets, SheetsError, TARGET
 
@@ -72,20 +73,20 @@ class SourceTests(unittest.TestCase):
 class SheetsTests(unittest.TestCase):
     def setUp(self):
         self.sheets = Sheets("test_workbook", "test_token", HEADERS, "IG")
-        self.header = ["Имя", "Телефон", "Instagram", "Источник", "Проверено"]
+        self.header = ["Имя", "Телефон", "Instagram", "Источник", "Проверено", "Компания / студия"]
         self.expected_row = ["Example Designer", "", PROFILE, SOURCE, "2026-01-01"]
 
     def test_reads_both_tabs_and_deduplicates_old_formats(self):
         metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
         with patch.object(self.sheets, "request", return_value=metadata):
             with patch.object(self.sheets, "values", side_effect=[
-                [self.header], [["IG"]],
+                [self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]],
                 [["@EXAMPLE_DESIGNER"], [PROFILE]],
-                [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']],
+                [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']], [], [],
             ]) as values:
                 target, all_profiles = self.sheets.snapshot()
         self.assertEqual(target, {PROFILE})
-        self.assertEqual(all_profiles, {PROFILE, OTHER_PROFILE})
+        self.assertEqual(all_profiles.profiles, {PROFILE, OTHER_PROFILE})
         values.assert_any_call(OTHER_TAB, "A2:A", render="FORMULA")
 
     def test_unreadable_existing_link_fails_closed(self):
@@ -101,10 +102,10 @@ class SheetsTests(unittest.TestCase):
                 self.assertEqual(self.sheets.append_and_verify([RECORD]), 1)
         path, options, body = request.call_args.args
         from urllib.parse import unquote
-        self.assertEqual(unquote(path), f"/values/'{TARGET}'!A1:E:append")
+        self.assertEqual(unquote(path), f"/values/'{TARGET}'!A1:F:append")
         self.assertEqual(options, {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
-        self.assertEqual(body["values"], [self.expected_row])
-        read.assert_called_once_with(TARGET, "A4:E4")
+        self.assertEqual(body["values"], [self.expected_row + [""]])
+        read.assert_called_once_with(TARGET, "A4:F4")
 
     def test_production_header_mapping_writes_handle_url_source_and_date(self):
         sheets = Sheets("test_workbook", "test_token", DEFAULT_HEADERS, "Instagram")
@@ -133,12 +134,12 @@ class SheetsTests(unittest.TestCase):
         metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
         with patch.object(sheets, "request", return_value=metadata):
             with patch.object(sheets, "values", side_effect=[
-                [self.header + ["Instagram handle"]], [["IG"]],
-                [[PROFILE]], [["@example_other"]], [["https://instagram.com/legacy_only/"]],
+                [self.header + ["Instagram handle"]], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]],
+                [[PROFILE]], [["@example_other"]], [["https://instagram.com/legacy_only/"]], [], [],
             ]):
                 target, all_profiles = sheets.snapshot()
         self.assertEqual(target, {PROFILE, OTHER_PROFILE})
-        self.assertEqual(all_profiles, {PROFILE, OTHER_PROFILE, "https://www.instagram.com/legacy_only/"})
+        self.assertEqual(all_profiles.profiles, {PROFILE, OTHER_PROFILE, "https://www.instagram.com/legacy_only/"})
 
     def test_readback_mismatch_is_unconfirmed(self):
         self.sheets.target_header = self.header
@@ -154,7 +155,7 @@ class RunTests(unittest.TestCase):
         collector = Mock()
         collector.verify.side_effect = lambda candidate: {**RECORD, **candidate}
         sheets = Mock()
-        sheets.snapshot.side_effect = snapshots
+        sheets.snapshot.side_effect = [(target, Identities(existing)) for target, existing in snapshots]
         sheets.append_and_verify.side_effect = append_error or (lambda rows: len(rows))
         output = io.StringIO()
         with patch.object(instagram_agent, "Sheets", return_value=sheets):
@@ -186,7 +187,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 1)
 
     def test_hourly_limit(self):
-        batch = [{**CANDIDATE, "instagram_url": f"https://instagram.com/example_{i}"}
+        batch = [{**CANDIDATE, "name": f"Designer {i}", "instagram_url": f"https://instagram.com/example_{i}"}
                  for i in range(55)]
         report, _, sheets, _ = self.execute([(set(), set())] * 2, batch, write=True)
         self.assertEqual(report["inserted"], 50)
