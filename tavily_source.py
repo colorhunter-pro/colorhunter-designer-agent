@@ -58,11 +58,14 @@ PORTFOLIO_TITLE = re.compile(
 
 
 def search_payload(query, domains, max_results):
-    return {
-        "query": query, "include_domains": domains,
+    payload = {
+        "query": query,
         "search_depth": "basic", "auto_parameters": False, "max_results": max_results,
         "include_answer": False, "include_raw_content": False, "include_usage": True,
     }
+    if domains:
+        payload["include_domains"] = domains
+    return payload
 
 
 def check_scheduled_quota(environ, report):
@@ -81,7 +84,7 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None):
     city = CITIES[hour % len(CITIES)]
     term = PORTFOLIO_TERMS[(hour // len(CITIES)) % len(PORTFOLIO_TERMS)]
     hosts = sorted(allowed_hosts)
-    offset = (hour // len(CITIES) // len(PORTFOLIO_TERMS)) % len(hosts)
+    offset = (hour // len(CITIES) // len(PORTFOLIO_TERMS)) % max(1, len(hosts))
     domains = (hosts[offset:] + hosts[:offset])[:20]
     report["attempted"] = 1
     result = request(token, "search", search_payload(
@@ -96,6 +99,7 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None):
 
     candidates = []
     seen = set()
+    report["results"] = len(result["results"])
     for row in result["results"]:
         title, url = row.get("title"), row.get("url")
         if not isinstance(title, str) or not isinstance(url, str):
@@ -105,7 +109,9 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None):
             parts = urlsplit(url)
         except ValueError:
             continue
-        if not name or parts.scheme != "https" or parts.netloc.lower() not in domains:
+        if (not name or parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or normalize_profile(url) or parts.hostname.lower() in {"instagram.com", "www.instagram.com"}
+                or (domains and parts.netloc.lower() not in domains)):
             continue
         if parts.query or parts.fragment or url in seen:
             continue

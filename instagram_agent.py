@@ -1,6 +1,7 @@
 """Verify reviewed Instagram candidates and optionally append them to Google Sheets."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 import http.client
 import json
@@ -8,13 +9,13 @@ import os
 import re
 import time
 import urllib.error
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from checkpoint import Checkpoint
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
-from tavily_source import check_scheduled_quota, discover_portfolios
+from tavily_source import discover_portfolios
 from wikidata_source import discover
 from osm_source import discover_studios
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
@@ -57,30 +58,48 @@ def reviewed_batch(environ, report=None):
         if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host)
     }
     report["source_policy"] = {"approved_hosts": len(approved_hosts), "ignored_entries": len(hosts - approved_hosts)}
-    try:
-        batch = load_reviewed_queue(environ)
-    except SourceError as error:
-        report["source_errors"][str(error)] += 1
-        batch = []
-    except (OSError, ValueError, http.client.HTTPException):
-        report["source_errors"]["reviewed_queue_unavailable"] += 1
-        batch = []
-    report["reviewed_queue"] = len(batch)
-
+    jobs = {"reviewed_queue": (load_reviewed_queue, (environ,))}
     if environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true":
-        try:
-            discovered, report["wikidata"] = discover(approved_hosts)
-        except SourceError as error:
-            report["source_errors"][str(error)] += 1
-        else:
-            batch.extend(discovered[:MAX_CANDIDATES - len(batch)])
-
+        jobs["wikidata"] = discover, (approved_hosts,)
     if environ.get("INSTAGRAM_ENABLE_OSM") == "true":
-        try:
-            report["openstreetmap"] = discover_studios()
-        except SourceError as error:
-            report["source_errors"][str(error)] += 1
-    return batch, Collector(approved_hosts)
+        jobs["openstreetmap"] = lambda: discover_studios(include_candidates=True), ()
+    if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
+        jobs["tavily"] = tavily_candidates, (environ, approved_hosts)
+
+    batch = []
+    automatic = {}
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = {name: pool.submit(function, *args) for name, (function, args) in jobs.items()}
+        for name, future in futures.items():
+            try:
+                result = future.result()
+            except SourceError as error:
+                report["source_errors"][str(error)] += 1
+                continue
+            except (OSError, ValueError, http.client.HTTPException):
+                report["source_errors"][name + "_unavailable"] += 1
+                continue
+            if name == "reviewed_queue":
+                batch.extend(result)
+                report[name] = len(result)
+            else:
+                candidates, report[name] = result
+                if name == "wikidata":
+                    batch.extend(candidates[:MAX_CANDIDATES - len(batch)])
+                else:
+                    automatic[name] = candidates
+    return batch, Collector(approved_hosts), automatic
+
+
+def tavily_candidates(environ, hosts):
+    metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
+    try:
+        return discover_portfolios(environ, hosts, metrics), metrics
+    except SourceError as error:
+        metrics["error"] = str(error)
+    except (ValueError, KeyError, TypeError, LookupError):
+        metrics["error"] = "tavily_invalid_response"
+    return [], metrics
 
 
 def evidence_date(raw):
@@ -120,13 +139,12 @@ def reviewed_candidate(raw):
         if not verified_at:
             return None
         candidate["verified_at"] = verified_at
-        email, phone = raw.get("email"), raw.get("phone")
-        if isinstance(email, str) and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip()) and len(email) <= 254:
-            candidate["email"] = email.strip()
-        if isinstance(phone, str) and re.fullmatch(r"\+?[0-9][0-9 ().-]{5,30}", phone.strip()):
-            digits = re.sub(r"\D", "", phone)
-            if 7 <= len(digits) <= 15:
-                candidate["phone"] = phone.strip()
+        contacts = {field: raw[field] for field in ("email", "phone") if isinstance(raw.get(field), str)}
+        if contacts:
+            candidate["_reviewed_contacts"] = contacts
+        followers = raw.get("followers")
+        if type(followers) is int and 0 <= followers <= 10**12:
+            candidate["followers"] = followers
     company = raw.get("company")
     if isinstance(company, str) and company.strip():
         candidate["company"] = company.strip()
@@ -141,6 +159,7 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
     for raw in batch:
         if len(records) >= limit or time.monotonic() >= deadline:
             break
+        report["reviewed_processed"] = report.get("reviewed_processed", 0) + 1
         candidate = reviewed_candidate(raw)
         if candidate is None:
             report["invalid"] += 1
@@ -180,44 +199,26 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
 
 
 
-def supplement_with_tavily(environ, collector, seen, limit, report, *, on_verified=None, verify=None):
-    metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
-    report["tavily"] = metrics
-    try:
-        if not collector.allowed_hosts:
-            check_scheduled_quota(environ, metrics)
-            metrics["search_skipped"] = "no_approved_domains"
-            return []
-        batch = discover_portfolios(environ, collector.allowed_hosts, metrics)
-    except SourceError as error:
-        metrics["error"] = str(error)
-        return []
-    except (ValueError, KeyError, TypeError, LookupError):
-        metrics["error"] = "tavily_invalid_response"
-        return []
-    records = []
-    deadline = time.monotonic() + 8 * 60
-    for candidate in batch:
-        if len(records) >= limit or time.monotonic() >= deadline:
-            break
-        try:
-            verified = (verify or collector.verify)(candidate, discover_profile=True)
-        except SourceError as error:
-            report["source_errors"][str(error)] += 1
+def enrich_contacts(record):
+    """Second pass over evidence already collected for a verified profile."""
+    result = {field: value for field, value in record.items() if not field.startswith("_")}
+    options = {"email": set(), "phone": set()}
+    for field, value in record.get("_reviewed_contacts", {}).items():
+        options[field].add(value.strip())
+    for link in record.get("_contact_links", ()):
+        scheme, _, value = link.partition(":")
+        field = "email" if scheme.lower() == "mailto" else "phone"
+        options[field].add(unquote(value.partition("?")[0]).strip())
+    for field, values in options.items():
+        if len(values) != 1:
             continue
-        match = seen.match(verified)
-        if match in {"duplicate_instagram", "duplicate_name"}:
-            report["duplicate"] += 1
-            report["identity_checks"][match] += 1
-            continue
-        records.append(verified)
-        seen.add(verified["name"], None, verified["instagram_url"])
-        metrics["verified"] = len(records)
-        if on_verified:
-            on_verified(verified)
-            if report["goal_reached"]:
-                break
-    return records
+        value = next(iter(values))
+        if field == "email" and len(value) <= 254 and re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", value):
+            result[field] = value
+        elif (field == "phone" and re.fullmatch(r"\+?[0-9][0-9 ().-]{5,30}", value)
+              and 7 <= len(re.sub(r"\D", "", value)) <= 15):
+            result[field] = value
+    return result
 
 
 def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
@@ -230,14 +231,16 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
     target_profiles, existing = sheets.snapshot()
     report["target_before"] = len(target_profiles)
     report["goal_reached"] = len(target_profiles) >= GOAL
-    limit = min(row_limit, GOAL - len(target_profiles))
+    limit = min(row_limit, HOURLY_LIMIT, GOAL - len(target_profiles))
+    report["run_target"] = max(0, limit)
     if limit <= 0:
         return
     state_id = environ.get("INSTAGRAM_STATE_SPREADSHEET_ID")
     if state_id and state_id == environ.get("SPREADSHEET_ID"):
         raise SheetsError("checkpoint_requires_separate_spreadsheet")
     state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
-    batch, collector = reviewed_batch(environ, report)
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
+    batch, collector, automatic = reviewed_batch(environ, report)
 
     def verify(candidate, **options):
         if state:
@@ -259,12 +262,13 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
             if live_index.match(record) not in {"duplicate_instagram", "duplicate_name"}
         ]
         report["duplicate_before_write"] = report.get("duplicate_before_write", 0) + len(pending) - len(fresh)
-        rows = fresh[:max(0, GOAL - len(target_profiles))]
+        rows = [enrich_contacts(record) for record in fresh[:max(0, GOAL - len(target_profiles))]]
         if rows:
             # An ambiguous append stops this cycle; the next one re-reads both tabs.
             report["write_status"] = "unconfirmed"
             report["inserted"] += sheets.append_and_verify(rows)
             report["write_status"] = "verified"
+            report["target_after_confirmed"] = len(target_profiles) + len(rows)
         report["goal_reached"] = len(target_profiles) + len(rows) >= GOAL
         pending.clear()
         last_flush = time.monotonic()
@@ -273,58 +277,72 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
         report["verified"] += 1
         if write:
             pending.append(record)
-            if report["verified"] == 1 or len(pending) >= WRITE_BATCH_SIZE or time.monotonic() - last_flush >= 20:
+            if len(pending) >= WRITE_BATCH_SIZE or time.monotonic() - last_flush >= 20:
                 flush()
 
-    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
-    if state and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
-        def accept_overture(record):
-            match = existing.match(record)
-            if match in {"duplicate_instagram", "duplicate_name"}:
-                report["duplicate"] += 1
-                report["identity_checks"][match] += 1
-                return False
-            if match == "studio_match":
-                report["identity_checks"][match] += 1
-            existing.add(record["name"], record.get("company"), record["instagram_url"])
-            on_verified(record)
-            return True
+    def keep_going():
+        return report["verified"] < limit and not report["goal_reached"] and time.monotonic() < deadline
 
-        try:
-            collect_overture(environ, state, collector.allowed_hosts, verify, accept_overture, report,
-                            keep_going=lambda: report["verified"] < limit and not report["goal_reached"]
-                            and time.monotonic() < deadline, commit=flush)
-        except SourceError as error:
-            report["source_errors"][str(error)] += 1
+    def accept(record):
+        match = existing.match(record)
+        if match in {"duplicate_instagram", "duplicate_name"}:
+            report["duplicate"] += 1
+            report["identity_checks"][match] += 1
+            return False
+        if match == "studio_match":
+            report["identity_checks"][match] += 1
+        existing.add(record["name"], record.get("company"), record["instagram_url"])
+        on_verified(record)
+        return True
+
+    reviews = {}
+
     def record_manual_review(place_id, candidate):
-        if not isinstance(place_id, str):
-            return
-        key = CANDIDATE_PREFIX + place_id
-        lead = state.entries.get(key)
-        if lead is None or lead["verification_status"] == "confirmed":
-            return
-        state.put(key, {**lead, "verification_status": "confirmed",
-                        "verification_evidence": candidate})
-        metrics = report.get("overture", {})
-        if "candidates_confirmed" in metrics:
-            metrics["candidates_confirmed"] += 1
+        if isinstance(place_id, str):
+            reviews[CANDIDATE_PREFIX + place_id] = candidate
 
-    before_batch = report["verified"], report["duplicate"]
-    discovery_errors = sum(report["source_errors"].values())
     for start in range(0, len(batch), CANDIDATE_BATCH_SIZE):
-        if report["goal_reached"] or report["verified"] >= limit or time.monotonic() >= deadline:
+        if not keep_going():
             break
         select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, limit - report["verified"], report,
                deadline=deadline, on_verified=on_verified, verify=verify,
                on_manual_review=record_manual_review if state else None)
         flush()
-    report["unprocessed"] = len(batch) - (
-        report["verified"] - before_batch[0] + report["duplicate"] - before_batch[1] + report["invalid"] + sum(report["source_errors"].values())
-    ) + discovery_errors - report.get("unapproved_domain_skipped", 0)
-    if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true" and report["verified"] < limit and not report["goal_reached"]:
-        supplement_with_tavily(environ, collector, existing, limit - report["verified"], report,
-                               on_verified=on_verified, verify=verify)
-        flush()
+    report["unprocessed"] = len(batch) - report.get("reviewed_processed", 0)
+    if state:
+        for key, candidate in reviews.items():
+            lead = state.entries.get(key)
+            if lead and lead["verification_status"] != "confirmed":
+                state.put(key, {**lead, "verification_status": "confirmed",
+                                "verification_evidence": enrich_contacts(candidate)})
+    if environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
+        if state:
+            try:
+                collect_overture(environ, state, collector.allowed_hosts, verify, accept, report,
+                                 keep_going=keep_going, commit=flush)
+            except SourceError as error:
+                report["source_errors"][str(error)] += 1
+        else:
+            report["overture"] = {"discovery_status": "missing_checkpoint"}
+
+    for source, candidates in automatic.items():
+        metrics = report[source]
+        for candidate in candidates:
+            if not keep_going():
+                break
+            if urlsplit(candidate["source_url"]).netloc.lower() not in collector.allowed_hosts:
+                metrics["unapproved_domain_skipped"] = metrics.get("unapproved_domain_skipped", 0) + 1
+                continue
+            try:
+                verified = verify(candidate, discover_profile=True, overture_person=(source == "openstreetmap"))
+            except SourceError as error:
+                rejected = metrics.setdefault("rejected", Counter())
+                rejected[str(error)] += 1
+                continue
+            if accept(verified):
+                metrics["verified"] = metrics.get("verified", 0) + 1
+    flush()
+    report["source_budget_exhausted"] = time.monotonic() >= deadline
     if state:
         state.flush()
 
@@ -362,6 +380,26 @@ def main():
         if report["write_status"] == "unconfirmed":
             report["confirmed_before_unverified_write"] = report["inserted"]
             report["inserted"] = None
+        confirmed = report["inserted"]
+        report["hourly_target"] = HOURLY_LIMIT
+        report["daily_target"] = HOURLY_LIMIT * 24
+        report["total_target"] = GOAL
+        measured = confirmed if args.write else report["verified"]
+        target = report.get("run_target", args.limit)
+        report["run_shortfall"] = None if measured is None else max(0, target - measured)
+        report["hourly_shortfall"] = None if not args.write or confirmed is None else max(0, HOURLY_LIMIT - confirmed)
+        if "error" in report:
+            report["outcome"] = "error"
+        elif report.get("goal_reached"):
+            report["outcome"] = "total_goal_reached"
+        elif report["run_shortfall"] == 0:
+            report["outcome"] = "run_target_met"
+        elif report.get("source_budget_exhausted"):
+            report["outcome"] = "source_budget_exhausted"
+        elif report.get("duplicate_before_write"):
+            report["outcome"] = "duplicates_on_write_recheck"
+        else:
+            report["outcome"] = "insufficient_verified_candidates"
         print(json.dumps(report, sort_keys=True))
     return int("error" in report or bool(report["source_errors"]))
 

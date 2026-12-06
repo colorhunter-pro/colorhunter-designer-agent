@@ -10,9 +10,11 @@ from urllib.parse import urlsplit
 
 from collector import SourceError, read_url
 from osm_source import REGIONS
+from main import normalize_profile
 
 RELEASE = "2026-11-18.0"
 PAGE_SIZE = 12
+MAX_QUEUE_ATTEMPTS = 50
 CANDIDATE_PREFIX = "overture-candidate-v1:"
 ATTRIBUTION = "Overture Maps Foundation, Places (CDLA-Permissive-2.0 / Apache-2.0): https://docs.overturemaps.org/guides/places/"
 
@@ -41,7 +43,7 @@ def assets(release, bounds):
         return list(filter(None, pool.map(match, items)))
 
 
-def query(release, region, last_id, discovery=False):
+def query(release, region, last_id):
     import duckdb
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
@@ -56,24 +58,20 @@ def query(release, region, last_id, discovery=False):
         db.execute("LOAD httpfs")
         db.execute("SET http_timeout = 15")
         db.execute("SET http_retries = 1")
-        fields = "id, names.primary, websites, socials" if discovery else "id, websites"
-        links = "(len(websites) > 0 OR len(socials) > 0)" if discovery else "len(websites) > 0"
-        return db.execute(f"""
-            SELECT {fields}
+        return db.execute("""
+            SELECT id, names.primary, websites, socials
             FROM read_parquet(?, hive_partitioning = true)
             WHERE bbox.xmin >= ? AND bbox.xmax <= ?
               AND bbox.ymin >= ? AND bbox.ymax <= ?
               AND (taxonomy.primary = 'interior_design'
                    OR list_contains(taxonomy.alternates, 'interior_design'))
-              AND {links} AND id > ?
+              AND (len(websites) > 0 OR len(socials) > 0) AND id > ?
             ORDER BY id LIMIT ?
         """, [paths, west, east, south, north, last_id, PAGE_SIZE]).fetchall()
 
 
-def fetch_page(release, region, last_id, *, discovery=False):
+def fetch_page(release, region, last_id):
     args = [sys.executable, __file__, release, str(region), last_id]
-    if discovery:
-        args.append("--discovery")
     try:
         process = subprocess.run(
             args, capture_output=True, check=True, timeout=100,
@@ -110,14 +108,11 @@ def public_links(values):
 def discover_candidates(state, release, report):
     cursor_key = f"overture-discovery-v1:{release}"
     region, last_id = state.entries.get(cursor_key, [0, ""])
-    metrics = report["overture"] = {
-        "attribution": ATTRIBUTION, "status": "discovery_only", "leads": 0,
-        "new_candidates": 0, "existing_candidates": 0, "cursor_advanced": False,
-    }
+    metrics = report["overture"]
     if region >= len(REGIONS):
-        metrics["status"] = "exhausted"
+        metrics["discovery_status"] = "exhausted"
     else:
-        rows = fetch_page(release, region, last_id, discovery=True)
+        rows = fetch_page(release, region, last_id)
         metrics["leads"] = len(rows)
         for place_id, name, websites, socials in rows:
             key = CANDIDATE_PREFIX + place_id
@@ -136,78 +131,77 @@ def discover_candidates(state, release, report):
         state.put(cursor_key, next_cursor)
         state.flush()
         metrics["cursor_advanced"] = state.write
-    candidates = [value for key, value in state.entries.items() if key.startswith(CANDIDATE_PREFIX)]
-    metrics["candidates_total"] = len(candidates)
-    metrics["candidates_confirmed"] = sum(row["verification_status"] == "confirmed" for row in candidates)
 
 
 def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit):
     release = environ.get("INSTAGRAM_OVERTURE_RELEASE") or RELEASE
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
         raise SourceError("overture_invalid_release")
-    if not hosts:
-        discover_candidates(state, release, report)
-        return
+    metrics = report["overture"] = {
+        "attribution": ATTRIBUTION, "discovery_status": "active", "leads": 0,
+        "new_candidates": 0, "existing_candidates": 0, "cursor_advanced": False,
+        "queue_checks": 0, "verified": 0, "rejected": Counter(),
+    }
+    try:
+        if keep_going():
+            discover_candidates(state, release, report)
+    except SourceError as error:
+        # A failed download does not prevent processing the persisted queue.
+        metrics["discovery_status"] = str(error)
+
+    candidates = {key: value for key, value in state.entries.items() if key.startswith(CANDIDATE_PREFIX)}
+    metrics["candidates_total"] = len(candidates)
+    pending = {}
+    for key, lead in candidates.items():
+        if lead["verification_status"] == "confirmed":
+            continue
+        urls = list(dict.fromkeys(filter(None, (approved_url(site, hosts) for site in lead["websites"]))))[:4]
+        if urls:
+            pending[key] = urls
+        else:
+            metrics["rejected"]["no_approved_website"] += 1
+
     policy = hashlib.sha256(" ".join(sorted(hosts)).encode()).hexdigest()
-    cursor_key = f"overture-v1:{release}:{policy}"
-    region, last_id = state.entries.get(cursor_key, [0, ""])
-    metrics = report["overture"] = {"attribution": ATTRIBUTION, "leads": 0, "verified": 0, "rejected": Counter()}
-    if region >= len(REGIONS):
-        metrics["status"] = "exhausted"
-        return
-    page_key = cursor_key + ":page"
-    saved = state.entries.get(page_key)
-    if saved and saved[0] == region and saved[1] == last_id:
-        rows, is_last_page = saved[2:]
-    else:
-        rows = [
-            [place_id, [url for site in websites[:4] if isinstance(site, str)
-                        and len(site) <= 400 and (url := approved_url(site, hosts))]]
-            for place_id, websites in fetch_page(release, region, last_id)
-        ]
-        is_last_page = len(rows) < PAGE_SIZE
-        state.put(page_key, [region, last_id, rows, is_last_page])
-        state.flush()
-    metrics["leads"] = len(rows)
-    next_cursor = [region, last_id]
-    for place_id, websites in rows:
-        if not keep_going():
+    cursor_key = "overture-queue-v1:" + policy
+    cursor = state.entries.get(cursor_key, "")
+    confirmed = {}
+    last_key = None
+    for key in sorted(pending, key=lambda key: (key <= cursor, key)):
+        if not keep_going() or metrics["queue_checks"] >= MAX_QUEUE_ATTEMPTS:
             break
-        for url in dict.fromkeys(websites):
+        last_key = key
+        metrics["queue_checks"] += 1
+        lead = candidates[key]
+        socials = {profile for url in lead["socials"] if (profile := normalize_profile(url))}
+        for url in pending[key]:
+            if not keep_going():
+                # Revisit a partially processed place in the next cycle.
+                last_key = None
+                break
             try:
-                record = verify({"source_url": url}, discover_profile=True, overture_person=True)
+                record = verify({"source_url": url, "company": lead.get("name") or ""},
+                                discover_profile=True, overture_person=True)
             except SourceError as error:
-                reason = str(error)
-                metrics["rejected"][reason] += 1
-                if reason in {"source_transport", "source_http_429", "source_http_503", "source_suspended"}:
-                    retry_key = "overture-retry:" + hashlib.sha256(url.encode()).hexdigest()
-                    attempts = state.entries.get(retry_key, 0) + 1
-                    state.put(retry_key, attempts)
-                    if attempts < 3:
-                        # Keep this place available on the next scheduled run.
-                        commit()
-                        state.flush()
-                        return
+                metrics["rejected"][str(error)] += 1
+                continue
+            if socials and record["instagram_url"] not in socials:
+                metrics["rejected"]["overture_social_mismatch"] += 1
                 continue
             if accept(record):
                 metrics["verified"] += 1
-            if not keep_going():
-                break
-        else:
-            next_cursor = [region, place_id]
-            continue
-        break
-    else:
-        if is_last_page:
-            next_cursor = [region + 1, ""]
+            confirmed[key] = {**lead, "verification_status": "confirmed",
+                              "verification_evidence": record}
+            break
     commit()
-    if next_cursor != [region, last_id]:
-        state.put(cursor_key, next_cursor)
-        if next_cursor[0] == region and next_cursor[1] != rows[-1][0]:
-            remaining = [row for row in rows if row[0] > next_cursor[1]]
-            state.put(page_key, [region, next_cursor[1], remaining, is_last_page])
+    for key, lead in confirmed.items():
+        state.put(key, lead)
+    if last_key:
+        state.put(cursor_key, last_key)
+    metrics["candidates_confirmed"] = sum(
+        state.entries[key]["verification_status"] == "confirmed" for key in candidates
+    )
     state.flush()
 
 
 if __name__ == "__main__":
-    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3], "--discovery" in sys.argv[4:])))
+    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3])))

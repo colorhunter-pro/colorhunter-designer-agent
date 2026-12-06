@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 
 from collector import SourceError, read_url
 from wikidata_source import USER_AGENT
+from urllib.parse import urlsplit
 
 ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
 ASIA_ENDPOINT = "https://ovp.dresel.systems/api-as/interpreter"
@@ -37,7 +38,7 @@ def request_overpass(query, endpoint):
                 raise SourceError(f"osm_http_{error.code}") from error
 
 
-def discover_studios():
+def discover_studios(*, include_candidates=False):
     day = datetime.now(timezone.utc).date().toordinal()
     region = REGIONS[day % len(REGIONS)]
     endpoint = ASIA_ENDPOINT if region[1] >= 60 else ENDPOINT
@@ -52,11 +53,28 @@ def discover_studios():
         if data.get("remark"):
             raise SourceError("osm_incomplete_response")
         studios = [item["tags"] for item in data["elements"]]
-        return {
+        metrics = {
             "studio_leads": len(studios),
             "with_website": sum(bool(item.get("website") or item.get("contact:website")) for item in studios),
             "attribution": "© OpenStreetMap contributors (ODbL): https://www.openstreetmap.org/copyright",
         }
+        if not include_candidates:
+            return metrics
+        candidates = []
+        for studio in studios:
+            url = studio.get("website") or studio.get("contact:website")
+            if not isinstance(url, str):
+                continue
+            try:
+                parts = urlsplit(url)
+                if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.fragment:
+                    continue
+            except ValueError:
+                continue
+            name = studio.get("name")
+            candidates.append({"source_url": url, "company": name if isinstance(name, str) else ""})
+        metrics["candidates"] = len(candidates)
+        return candidates, metrics
     except (OSError, http.client.HTTPException) as error:
         raise SourceError("osm_network_error") from error
     except (ValueError, KeyError, TypeError, LookupError) as error:

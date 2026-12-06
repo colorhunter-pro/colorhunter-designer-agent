@@ -2,7 +2,7 @@ from collections import Counter
 import unittest
 from unittest.mock import Mock, patch
 
-from collector import Collector
+from collector import Collector, SourceError
 from overture_source import CANDIDATE_PREFIX, PAGE_SIZE, RELEASE, collect
 
 
@@ -22,23 +22,27 @@ class OvertureTests(unittest.TestCase):
                                           discover_profile=True, overture_person=True)
         self.assertEqual(record["instagram_url"], "https://www.instagram.com/example_designer/")
 
-    def test_resume_uses_saved_page_and_advances_after_commit(self):
-        state = Mock()
-        state.entries = {}
+    def test_processes_persisted_queue_when_new_discovery_fails(self):
+        state = Mock(write=True)
+        key = CANDIDATE_PREFIX + "001"
+        state.entries = {key: {
+            "place_id": "001", "name": "Studio", "websites": ["https://studio.example/a"],
+            "socials": ["https://instagram.com/designer"], "verification_status": "pending",
+        }}
         state.put.side_effect = state.entries.__setitem__
-        rows = [["001", ["https://studio.example/a"]], ["002", ["https://studio.example/b"]]]
+        report = {}
+        record = {"instagram_url": "https://www.instagram.com/designer/"}
+        verify = Mock(return_value=record)
         accept = Mock(return_value=True)
-        verify = Mock(return_value={})
-        report = {"source_errors": Counter()}
-        commit = Mock()
-        with patch("overture_source.fetch_page", return_value=rows) as fetch:
-            collect({}, state, {"studio.example"}, verify, accept, report,
-                    keep_going=lambda: accept.call_count < 1, commit=commit)
+        def commit():
+            self.assertEqual(state.entries[key]["verification_status"], "pending")
+        with patch("overture_source.fetch_page", side_effect=SourceError("overture_unavailable")):
             collect({}, state, {"studio.example"}, verify, accept, report,
                     keep_going=lambda: True, commit=commit)
-        fetch.assert_called_once_with(RELEASE, 0, "")
-        self.assertEqual(verify.call_args.args[0]["source_url"], "https://studio.example/b")
-        self.assertEqual(commit.call_count, 2)
+        self.assertEqual(verify.call_args.args[0]["source_url"], "https://studio.example/a")
+        accept.assert_called_once_with(record)
+        self.assertEqual(state.entries[key]["verification_status"], "confirmed")
+        self.assertEqual(report["overture"]["discovery_status"], "overture_unavailable")
 
     def test_discovery_persists_leads_before_cursor_and_skips_known_ids(self):
         state = Mock(write=True)
@@ -63,7 +67,7 @@ class OvertureTests(unittest.TestCase):
             collect({}, state, set(), verify, accept, report, keep_going=lambda: True, commit=Mock())
         self.assertNotIn(cursor, snapshots[0])
         self.assertEqual(snapshots[1][cursor], [0, rows[-1][0]])
-        fetch.assert_called_with(RELEASE, 0, rows[-1][0], discovery=True)
+        fetch.assert_called_with(RELEASE, 0, rows[-1][0])
         self.assertEqual(report["overture"]["new_candidates"], 0)
         self.assertEqual(report["overture"]["existing_candidates"], 1)
         self.assertEqual(report["overture"]["candidates_total"], PAGE_SIZE)
