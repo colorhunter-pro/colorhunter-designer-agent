@@ -22,12 +22,10 @@ from wikidata_source import discover
 from osm_source import discover_studios
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
-GOAL = 50_000
-DEFAULT_RUN_LIMIT = 50
-HOURLY_LIMIT = 50
+FIRST_MILESTONE = 50_000
+HOURLY_TARGET = 50
 CANDIDATE_BATCH_SIZE = 50
-WRITE_BATCH_SIZE = 5
-MAX_CANDIDATES = 200
+WRITE_BATCH_SIZE = 50
 SOURCE_BUDGET_SECONDS = 40 * 60
 SOURCE_TYPES = {"studio", "directory"}
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
@@ -46,8 +44,8 @@ def load_reviewed_queue(environ):
         inline = read_url(feed, {"Authorization": "Bearer " + token},
                           max_body=512_000, content_type="application/json")
     batch = json.loads(inline) if inline else []
-    if not isinstance(batch, list) or len(batch) > MAX_CANDIDATES:
-        raise SourceError("invalid_reviewed_batch_size")
+    if not isinstance(batch, list):
+        raise SourceError("invalid_reviewed_batch")
     return batch
 
 
@@ -205,7 +203,7 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
     if deadline is None:
         deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for raw in batch:
-        if len(records) >= limit or time.monotonic() >= deadline:
+        if (limit is not None and len(records) >= limit) or time.monotonic() >= deadline:
             break
         report["reviewed_processed"] = report.get("reviewed_processed", 0) + 1
         candidate = reviewed_candidate(raw)
@@ -242,8 +240,6 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
                  website=verified.get("website"))
         if on_verified:
             on_verified(verified)
-            if report["goal_reached"]:
-                break
     return records
 
 
@@ -270,7 +266,8 @@ def enrich_contacts(record):
     return result
 
 
-def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=None):
+def run(environ, write, report, row_limit=None, *, tavily_audit=None):
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     sheets = Sheets(
         environ.get("SPREADSHEET_ID", ""),
         environ.get("SHEETS_ACCESS_TOKEN", ""),
@@ -280,11 +277,10 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
     target_profiles, existing = sheets.snapshot()
     target_count = existing.target_count if existing.target_count is not None else len(target_profiles)
     report["target_before"] = target_count
-    report["goal_reached"] = target_count >= GOAL
-    limit = min(row_limit, HOURLY_LIMIT, GOAL - target_count)
-    report["run_target"] = max(0, limit)
-    if limit <= 0:
-        return
+    report["first_milestone_reached"] = target_count >= FIRST_MILESTONE
+    report["run_target"] = HOURLY_TARGET
+    if row_limit is not None:
+        report["diagnostic_limit"] = row_limit
     state_id = environ.get("INSTAGRAM_STATE_SPREADSHEET_ID")
     if state_id and state_id == environ.get("SPREADSHEET_ID"):
         raise SheetsError("checkpoint_requires_separate_spreadsheet")
@@ -299,7 +295,6 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
         batch, collector, automatic = reviewed_batch(
             environ, report, tavily_audit=tavily_audit, regional=state is not None
         )
-    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
 
     evidence_cache = EvidenceCache(state, queue_review=write)
     report["evidence_cache"] = evidence_cache.metrics
@@ -313,7 +308,7 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
 
     def flush():
         nonlocal last_flush
-        if not pending or report["goal_reached"]:
+        if not pending:
             return
         if state:
             state.flush()
@@ -324,14 +319,14 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
             if live_index.match(record) not in {"duplicate_instagram", "duplicate_name"}
         ]
         report["duplicate_before_write"] = report.get("duplicate_before_write", 0) + len(pending) - len(fresh)
-        rows = [enrich_contacts(record) for record in fresh[:max(0, GOAL - target_count)]]
+        rows = [enrich_contacts(record) for record in fresh]
         if rows:
             # An ambiguous append stops this cycle; the next one re-reads both tabs.
             report["write_status"] = "unconfirmed"
             report["inserted"] += sheets.append_and_verify(rows)
             report["write_status"] = "verified"
             report["target_after_confirmed"] = target_count + len(rows)
-        report["goal_reached"] = target_count + len(rows) >= GOAL
+        report["first_milestone_reached"] = target_count + len(rows) >= FIRST_MILESTONE
         pending.clear()
         last_flush = time.monotonic()
 
@@ -343,11 +338,14 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
                 flush()
 
     def remaining():
+        if row_limit is None:
+            return None
         used = report["inserted"] + len(pending) if write else report["verified"]
-        return limit - used
+        return row_limit - used
 
     def keep_going():
-        return remaining() > 0 and not report["goal_reached"] and time.monotonic() < deadline
+        left = remaining()
+        return (left is None or left > 0) and time.monotonic() < deadline
 
     def accept(record):
         match = existing.match(record)
@@ -437,10 +435,10 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="Append and verify rows in the existing tab")
-    parser.add_argument("--limit", type=int, default=DEFAULT_RUN_LIMIT, help="Maximum number of verified rows")
+    parser.add_argument("--limit", type=int, help="Optional maximum for a read-only diagnostic")
     args = parser.parse_args()
-    if not 1 <= args.limit <= HOURLY_LIMIT:
-        parser.error(f"--limit must be between 1 and {HOURLY_LIMIT}")
+    if args.limit is not None and (args.limit < 1 or args.write):
+        parser.error("--limit requires a positive integer and read-only mode")
     report = {
         "mode": "write" if args.write else "dry-run",
         "inserted": 0, "verified": 0, "invalid": 0, "duplicate": 0, "unprocessed": 0,
@@ -473,25 +471,21 @@ def main():
             report["confirmed_before_unverified_write"] = report["inserted"]
             report["inserted"] = None
         confirmed = report["inserted"]
-        report["hourly_target"] = HOURLY_LIMIT
-        report["daily_target"] = HOURLY_LIMIT * 24
-        report["total_target"] = GOAL
+        report["hourly_target"] = HOURLY_TARGET
+        report["daily_target"] = HOURLY_TARGET * 24
+        report["first_milestone"] = FIRST_MILESTONE
         measured = confirmed if args.write else report["verified"]
-        target = report.get("run_target", args.limit)
-        report["run_shortfall"] = None if measured is None else max(0, target - measured)
-        report["hourly_shortfall"] = None if not args.write or confirmed is None else max(0, HOURLY_LIMIT - confirmed)
+        report["run_shortfall"] = None if measured is None else max(0, HOURLY_TARGET - measured)
+        report["hourly_shortfall"] = None if not args.write else report["run_shortfall"]
+        report["hourly_target_met"] = None if not args.write or confirmed is None else confirmed >= HOURLY_TARGET
         if "error" in report:
             report["outcome"] = "error"
-        elif report.get("goal_reached"):
-            report["outcome"] = "total_goal_reached"
-        elif report["run_shortfall"] == 0:
-            report["outcome"] = "run_target_met"
         elif report.get("source_budget_exhausted"):
             report["outcome"] = "source_budget_exhausted"
-        elif report.get("duplicate_before_write"):
-            report["outcome"] = "duplicates_on_write_recheck"
+        elif args.limit is not None and report["verified"] >= args.limit:
+            report["outcome"] = "diagnostic_limit_reached"
         else:
-            report["outcome"] = "insufficient_verified_candidates"
+            report["outcome"] = "available_candidates_processed"
         print(json.dumps(report, sort_keys=True))
     return int("error" in report or bool(report["source_errors"]))
 
