@@ -31,7 +31,7 @@ DEFAULT_OTHER_INSTAGRAM_HEADER = "Instagram"
 OTHER_NAME = "Имя и фамилия дизайнера"
 OTHER_COMPANY = "Название компании или студии"
 REQUIRED_FIELDS = {"name", "source_url"}
-OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links", "instagram_handle", "instagram_url", "website", "specialization", "verified_at"}
+OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links", "instagram_handle", "instagram_url", "website", "specialization", "verified_at", "city"}
 
 
 class SheetsError(Exception):
@@ -227,6 +227,11 @@ class Sheets:
 
     def record_rows(self, records):
         fields = {header: field for field, header in self.headers.items()}
+        if any(record.get("city") for record in records):
+            city_header = self.headers.get("city", "Город")
+            if self.target_header.count(city_header) != 1:
+                raise SheetsError("city_header_missing_or_ambiguous")
+            fields[city_header] = "city"
         follower_header = self.headers.get("followers", DEFAULT_HEADERS["followers"])
         if follower_header in self.target_header:
             if self.target_header.count(follower_header) != 1 or self.target_header.index(follower_header) != 17:

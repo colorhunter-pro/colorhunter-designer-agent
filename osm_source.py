@@ -6,6 +6,7 @@ import time
 import urllib.error
 from urllib.parse import urlencode
 
+from geography import locality, russian_address
 from collector import SourceError, read_url
 from wikidata_source import USER_AGENT
 from search_geography import LEGACY, REGIONS
@@ -36,9 +37,9 @@ def discover_studios(*, include_candidates=False, public_directory=False, region
     region = REGIONS[region_index] if region_index is not None else LEGACY[day % len(LEGACY)]
     endpoint = ASIA_ENDPOINT if region[1] >= 60 else ENDPOINT
     bbox = ",".join(map(str, region))
-    scope = '(area.country)' if region_index is not None else ''
-    country = 'area["ISO3166-1"="RU"][admin_level=2]->.country;' if scope else ''
-    output = "out tags;" if scope else "out tags 100;"
+    scope = '(area.country)'
+    country = 'area["ISO3166-1"="RU"][admin_level=2]->.country;'
+    output = "out tags;" if region_index is not None else "out tags 100;"
     query = (
         f'[out:json][timeout:10];{country}(nwr["office"="interior_design"]({bbox}){scope};'
         f'nwr["craft"="interior_design"]({bbox}){scope};);{output}'
@@ -70,6 +71,13 @@ def discover_studios(*, include_candidates=False, public_directory=False, region
                         "specialization": "Дизайн интерьеров", "_studio": True, "_open_data": True,
                         "_source_id": f"osm:{kind}/{object_id}",
                     }
+                    country_tag = studio.get("addr:country")
+                    city = (
+                        russian_address(country_tag, studio.get("addr:city"), studio.get("addr:region"))
+                        if country_tag else locality(studio.get("addr:city")) or locality(studio.get("addr:region"))
+                    )
+                    if city:
+                        record.update(city=city, _geography="RU")
                     website = studio.get("website") or studio.get("contact:website")
                     if isinstance(website, str):
                         try:

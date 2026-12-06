@@ -38,7 +38,10 @@ def store_page(state, source, records, cursor_key, cursor):
     saved = {
         prefix + record["_source_id"]: record for record in records
         if prefix + record["_source_id"] not in state.entries
+        or (record.get("city") and not state.entries[prefix + record["_source_id"]].get("city"))
     }
+    if any(key in state.entries for key in saved):
+        state.put(f"regional-queue-v1:{source}", 0)
     state.put_many(saved)
     state.put(cursor_key, cursor)
     state.flush()
@@ -101,6 +104,26 @@ def collect_regions(environ, state, report, *, keep_going, accept, commit):
     # Work off the cached pages and alternate sources so a slow source cannot
     # consume the entire run while the others have fresh results.
     pending = set(sources)
+    week = int(time.time() // (7 * 86400))
+    for source in sources:
+        repeat_key = f"regional-rescan-v1:{source}:{release if source == 'overture' else ''}"
+        if source == "overture":
+            discovery_key = f"overture-discovery-v1:{release}"
+            exhausted = state.entries.get(discovery_key, [0, ""])[0] >= len(REGIONS)
+            initial = [0, ""]
+        elif source == "openstreetmap":
+            discovery_key = "regional-discovery-v1:openstreetmap"
+            exhausted = state.entries.get(discovery_key, 0) >= len(REGIONS)
+            initial = 0
+        else:
+            discovery_key = "regional-discovery-v1:wikidata"
+            exhausted = state.entries.get(discovery_key, [0, ""])[0] >= 2
+            initial = [0, ""]
+        if exhausted and state.entries.get(repeat_key) != week:
+            state.put(discovery_key, initial)
+            state.put(f"regional-queue-v1:{source}", 0)
+            state.put(repeat_key, week)
+    state.flush()
     next_osm_request = 0
     while pending and keep_going():
         report["regional_rounds"] = report.get("regional_rounds", 0) + 1

@@ -233,7 +233,9 @@ class SheetsTests(unittest.TestCase):
 class RunTests(unittest.TestCase):
     def execute(self, snapshots, batch, *, write=False, append_error=None):
         collector = Mock(allowed_hosts={"studio.example"}, requests={})
-        collector.verify.side_effect = lambda candidate, **options: {**RECORD, **candidate}
+        collector.verify.side_effect = lambda candidate, **options: {
+            **RECORD, **candidate, "city": "Москва", "_geography": "RU", "specialization": "Дизайн интерьеров",
+        }
         sheets = Mock()
         sheets.snapshot.side_effect = [(target, Identities(existing)) for target, existing in snapshots]
         sheets.append_and_verify.side_effect = append_error or (lambda rows: len(rows))
@@ -303,10 +305,12 @@ class RunTests(unittest.TestCase):
 class IndependentSourcesTests(unittest.TestCase):
     def test_private_queue_imports_only_approved_profiles_without_discovery(self):
         names = [f"Дизайнер {number}" for number in range(52)]
-        rows = [instagram_agent.REVIEW_QUEUE_HEADERS, ["На проверке"]]
+        rows = [instagram_agent.REVIEW_QUEUE_HEADERS + ["Страна", "Город или регион", "Специализация"],
+                ["На проверке"]]
         for number, name in enumerate(names):
             rows.append(["Подтверждена", name, "", f"https://www.instagram.com/test{number}/",
-                         SOURCE, "2026-01-01", "studio", "", "Личная ссылка на странице автора"])
+                         SOURCE, "2026-01-01", "studio", "", "Личная ссылка на странице автора",
+                         "Россия", "Москва", "Дизайн интерьеров"])
         sheets, queue = Mock(), Mock()
         sheets.snapshot.side_effect = [(set(), Identities()) for _ in range(11)]
         sheets.append_and_verify.side_effect = len
@@ -336,7 +340,8 @@ class IndependentSourcesTests(unittest.TestCase):
             metrics["result_statuses"] = ["queued_structured_person", "queued_structured_person"]
             return candidates
 
-        person = {"@type": "Person", "name": RECORD["name"], "jobTitle": "Interior designer", "sameAs": PROFILE}
+        person = {"@type": "Person", "name": RECORD["name"], "jobTitle": "Interior designer", "sameAs": PROFILE,
+                  "address": {"addressCountry": "RU", "addressLocality": "Москва"}}
         structured_page = PUBLIC_PAGE + f'<script type="application/ld+json">{json.dumps(person)}</script>'
         with patch.object(instagram_agent, "Sheets", return_value=sheets), \
                 patch.object(instagram_agent, "discover_portfolios", side_effect=discovery), \

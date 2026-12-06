@@ -11,7 +11,7 @@ import sys
 from urllib.parse import urlsplit
 
 from collector import SourceError, read_url
-from search_geography import BOUNDARY, LEGACY, REGIONS
+from search_geography import BOUNDARY, REGIONS
 from main import normalize_profile
 
 RELEASE = "2026-11-18.0"
@@ -62,19 +62,15 @@ def query(release, region, last_id, paths=None):
         db.execute("LOAD httpfs")
         db.execute("SET http_timeout = 15")
         db.execute("SET http_retries = 1")
-        boundary = ""
-        params = [paths, west, east, south, north]
-        if region >= len(LEGACY):
-            db.execute("INSTALL spatial FROM 'https://extensions.duckdb.org'")
-            db.execute("LOAD spatial")
-            boundary = "AND ST_Intersects(ST_GeomFromGeoJSON(?), ST_Point(bbox.xmin, bbox.ymin))"
-            params.append(BOUNDARY.read_text(encoding="utf-8"))
+        db.execute("INSTALL spatial FROM 'https://extensions.duckdb.org'")
+        db.execute("LOAD spatial")
+        params = [paths, west, east, south, north, BOUNDARY.read_text(encoding="utf-8")]
         return db.execute(f"""
-            SELECT id, names.primary, websites, socials
+            SELECT id, names.primary, websites, socials, addresses
             FROM read_parquet(?, hive_partitioning = true)
             WHERE bbox.xmin >= ? AND bbox.xmax <= ?
               AND bbox.ymin >= ? AND bbox.ymax <= ?
-              {boundary}
+              AND ST_Intersects(ST_GeomFromGeoJSON(?), ST_Point(bbox.xmin, bbox.ymin))
               AND (taxonomy.primary = 'interior_design'
                    OR list_contains(taxonomy.alternates, 'interior_design'))
               AND names.primary IS NOT NULL AND id > ?
@@ -130,15 +126,19 @@ def discover_candidates(state, release, report):
         rows = fetch_page(release, region, last_id)
         metrics["leads"] += len(rows)
         entries = {}
-        for place_id, name, websites, socials in rows:
+        for place_id, name, websites, socials, *extra in rows:
             key = CANDIDATE_PREFIX + place_id
-            if key in state.entries or key in entries:
+            previous = state.entries.get(key)
+            if key in entries or (previous is not None and (previous.get("addresses") or not extra or not extra[0])):
                 metrics["existing_candidates"] += 1
                 continue
+            if previous is not None:
+                # The older lead had no address. Recheck it through the public queue.
+                state.put("regional-queue-v1:overture", 0)
             entries[key] = {
                 "place_id": place_id, "release": release, "name": name,
                 "websites": public_links(websites), "socials": public_links(socials),
-                "verification_status": "pending",
+                "verification_status": "pending", "addresses": extra[0] if extra else [],
             }
             metrics["new_candidates"] += 1
         # Persist every candidate before moving the cursor. A replay skips stored IDs.

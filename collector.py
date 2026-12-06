@@ -11,6 +11,7 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit
 
 from main import normalize_profile
+from geography import russian_address
 
 AGENT = "ColorHunterDirectoryProbe"
 MAX_BODY = 2_000_000
@@ -95,8 +96,7 @@ def words(value):
     return " ".join(re.findall(r"\w+", value.casefold()))
 
 
-def structured_person(scripts, profile):
-    names = set()
+def structured_nodes(scripts):
     for script in scripts:
         try:
             root = json.loads(script)
@@ -105,17 +105,41 @@ def structured_person(scripts, profile):
         nodes = root if isinstance(root, list) else [root]
         if isinstance(root, dict) and isinstance(root.get("@graph"), list):
             nodes = root["@graph"]
-        for node in nodes:
-            if not isinstance(node, dict) or node.get("@type") != "Person":
-                continue
-            name, job, links = (node.get(field) for field in ("name", "jobTitle", "sameAs"))
-            links = [links] if isinstance(links, str) else links
-            if (isinstance(name, str) and 2 <= len(words(name).split()) <= 5
-                    and isinstance(job, str)
-                    and re.search(r"interior designer|дизайнер интерьер", job.casefold())
-                    and isinstance(links, list)
-                    and profile in {normalize_profile(link) for link in links}):
-                names.add(name.strip())
+        yield from (node for node in nodes if isinstance(node, dict))
+
+
+def structured_location(scripts, name):
+    cities = set()
+    for node in structured_nodes(scripts):
+        label = node.get("name")
+        if not isinstance(label, str) or words(label) != name:
+            continue
+        address = node.get("address")
+        if not isinstance(address, dict):
+            continue
+        country = address.get("addressCountry")
+        if isinstance(country, dict):
+            country = country.get("name")
+        city = russian_address(country, address.get("addressLocality"), address.get("addressRegion"))
+        if not city:
+            return None
+        cities.add(city)
+    return cities.pop() if len(cities) == 1 else None
+
+
+def structured_person(scripts, profile):
+    names = set()
+    for node in structured_nodes(scripts):
+        if not isinstance(node, dict) or node.get("@type") != "Person":
+            continue
+        name, job, links = (node.get(field) for field in ("name", "jobTitle", "sameAs"))
+        links = [links] if isinstance(links, str) else links
+        if (isinstance(name, str) and 2 <= len(words(name).split()) <= 5
+                and isinstance(job, str)
+                and re.search(r"interior designer|дизайнер интерьер", job.casefold())
+                and isinstance(links, list)
+                and profile in {normalize_profile(link) for link in links}):
+            names.add(name.strip())
     if len(names) != 1:
         raise SourceError("person_not_confirmed")
     return names.pop()
@@ -218,6 +242,9 @@ class Collector:
         if not overture_person and not re.search(profession, page_words):
             raise SourceError("profession_not_confirmed")
         verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
+        city = structured_location(page.structured, name)
+        if city:
+            verified.update(city=city, _geography="RU", specialization="Дизайн интерьеров")
         verified["_contact_links"] = list(dict.fromkeys(
             link for link in page.links if link.lower().startswith(("mailto:", "tel:"))
         ))[:30]

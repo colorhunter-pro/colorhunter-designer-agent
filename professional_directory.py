@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from identity import key
+from geography import russian_address
 from overture_source import ATTRIBUTION
 
 INTERIOR = re.compile(r"интерьер|interiors?\b|\bintdesign", re.I)
@@ -60,6 +61,13 @@ def overture_record(lead):
         "name": name, "company": name, "_studio": True, "_source_id": place_id,
         "specialization": "Дизайн интерьеров", "source_url": source, "source_note": f"{source} | GERS: {place_id} | {ATTRIBUTION}",
     }
+    addresses = lead.get("addresses") or ()
+    locations = {
+        russian_address(address.get("country"), address.get("locality"), address.get("region"))
+        for address in addresses if isinstance(address, dict)
+    }
+    if len(locations) == 1 and None not in locations:
+        record.update(city=locations.pop(), _geography="RU")
     sites = list(dict.fromkeys(filter(None, map(public_url, lead.get("websites") or ()))))
     if len(sites) == 1:
         record["website"] = sites[0]
