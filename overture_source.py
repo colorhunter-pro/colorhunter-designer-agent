@@ -16,7 +16,6 @@ from main import normalize_profile
 
 RELEASE = "2026-11-18.0"
 PAGE_SIZE = 300
-MAX_QUEUE_ATTEMPTS = 50
 CANDIDATE_PREFIX = "overture-candidate-v1:"
 ATTRIBUTION = "Overture Maps Foundation, Places (CDLA-Permissive-2.0 / Apache-2.0): https://docs.overturemaps.org/guides/places/"
 
@@ -198,7 +197,7 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
     confirmed = {}
     last_key = None
     for key in sorted(pending, key=lambda key: (key <= cursor, key)):
-        if not keep_going() or metrics["queue_checks"] >= MAX_QUEUE_ATTEMPTS:
+        if not keep_going():
             break
         last_key = key
         metrics["queue_checks"] += 1

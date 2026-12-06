@@ -7,7 +7,7 @@ import urllib.error
 
 from checkpoint import Checkpoint
 from collector import SourceError
-from instagram_agent import HOURLY_LIMIT, run
+from instagram_agent import run
 from sheets import SheetsError
 
 
@@ -31,7 +31,7 @@ def audit(environ):
     report = {"source_errors": Counter(), "identity_checks": Counter(),
               "verified": 0, "inserted": 0, "duplicate": 0, "invalid": 0}
     rows = []
-    run(config, False, report, HOURLY_LIMIT, tavily_audit=rows)
+    run(config, False, report, None, tavily_audit=rows)
     metrics = report.get("tavily", {})
     statuses = metrics.get("result_statuses", [])
     for index, status in enumerate(statuses):

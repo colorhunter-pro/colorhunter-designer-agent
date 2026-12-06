@@ -1,6 +1,7 @@
 import io
 import json
 import unittest
+from urllib.error import HTTPError
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
@@ -129,6 +130,23 @@ class SheetsTests(unittest.TestCase):
             "ranges": [f"'{TARGET}'!C2:C", f"'{OTHER_TAB}'!A2:A"], "valueRenderOption": "FORMULA",
         })
 
+    def test_retries_explicit_quota_rejection(self):
+        quota = HTTPError("https://sheets.googleapis.com", 429, "quota", {"Retry-After": "3"}, None)
+        response = io.BytesIO(b'{"updates":{"updatedRows":1}}')
+        with patch("sheets.opener.open", side_effect=[quota, response]) as request, \
+                patch("sheets.time.sleep") as sleep:
+            result = self.sheets.request("/values/example:append", data={"values": [["record"]]})
+        self.assertEqual(result["updates"]["updatedRows"], 1)
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(3)
+
+    def test_does_not_retry_ambiguous_server_error(self):
+        failure = HTTPError("https://sheets.googleapis.com", 503, "failed", {}, None)
+        with patch("sheets.opener.open", side_effect=failure) as request:
+            with self.assertRaises(HTTPError):
+                self.sheets.request("/values/example:append", data={"values": [["record"]]})
+        request.assert_called_once()
+
     def test_unreadable_existing_link_fails_closed(self):
         with patch.object(self.sheets, "values", return_value=[["link label"]]):
             with self.assertRaisesRegex(SheetsError, "unrecognized_instagram_cell"):
@@ -233,30 +251,33 @@ class RunTests(unittest.TestCase):
         self.assertEqual((report["duplicate"], report["verified"], report["inserted"], code), (2, 1, 0, 0))
         sheets.append_and_verify.assert_not_called()
 
-    def test_stops_before_reading_sources_when_already_at_goal(self):
-        profiles = set(range(instagram_agent.GOAL))
-        report, _, sheets, feed = self.execute([(profiles, profiles)], [CANDIDATE], write=True)
-        self.assertTrue(report["goal_reached"])
-        feed.assert_not_called()
-        sheets.append_and_verify.assert_not_called()
-
-    def test_batch_is_capped_at_remaining_goal(self):
-        profiles = set(range(instagram_agent.GOAL - 1))
-        other = {**CANDIDATE, "instagram_url": OTHER_PROFILE}
-        report, _, sheets, _ = self.execute([(profiles, profiles)] * 2, [CANDIDATE, other], write=True)
-        self.assertTrue(report["goal_reached"])
+    def test_collects_after_first_milestone(self):
+        profiles = set(range(instagram_agent.FIRST_MILESTONE))
+        report, _, sheets, feed = self.execute([(profiles, profiles)] * 2, [CANDIDATE], write=True)
+        self.assertTrue(report["first_milestone_reached"])
         self.assertEqual(report["inserted"], 1)
-        self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 1)
+        self.assertEqual(report["target_after_confirmed"], instagram_agent.FIRST_MILESTONE + 1)
+        feed.assert_called_once()
+        sheets.append_and_verify.assert_called_once()
 
-    def test_default_hourly_target(self):
+    def test_batch_crosses_first_milestone(self):
+        profiles = set(range(instagram_agent.FIRST_MILESTONE - 1))
+        other = {**CANDIDATE, "name": "Another Designer", "instagram_url": OTHER_PROFILE}
+        report, _, sheets, _ = self.execute([(profiles, profiles)] * 2, [CANDIDATE, other], write=True)
+        self.assertTrue(report["first_milestone_reached"])
+        self.assertEqual(report["inserted"], 2)
+        self.assertEqual(len(sheets.append_and_verify.call_args.args[0]), 2)
+
+    def test_hourly_norm_does_not_limit_insertions(self):
         batch = [{**CANDIDATE, "name": f"Designer {i}", "instagram_url": f"https://instagram.com/example_{i}"}
-                 for i in range(55)]
-        report, _, sheets, _ = self.execute([(set(), set())] * 12, batch, write=True)
-        self.assertEqual(report["inserted"], 50, report)
-        self.assertEqual(report["unprocessed"], 5)
+                 for i in range(125)]
+        report, _, sheets, _ = self.execute([(set(), set())] * 4, batch, write=True)
+        self.assertEqual(report["inserted"], 125, report)
+        self.assertTrue(report["hourly_target_met"])
+        self.assertEqual(report["hourly_shortfall"], 0)
+        self.assertEqual(report["unprocessed"], 0)
         sizes = [len(item.args[0]) for item in sheets.append_and_verify.call_args_list]
-        self.assertEqual(sizes, [5] * 10)
-        self.assertEqual(sum(sizes), 50)
+        self.assertEqual(sizes, [50, 50, 25])
         self.assertLessEqual(max(sizes), instagram_agent.WRITE_BATCH_SIZE)
 
     def test_rechecks_both_tabs_before_write(self):
@@ -300,9 +321,9 @@ class IndependentSourcesTests(unittest.TestCase):
             instagram_agent.run(environ, True, report)
         discovery.assert_not_called()
         fetch.assert_not_called()
-        self.assertEqual(report["inserted"], 50, report)
-        self.assertEqual(sheets.append_and_verify.call_count, 10)
-        self.assertEqual(report["unprocessed"], 2)
+        self.assertEqual(report["inserted"], 52, report)
+        self.assertEqual(sheets.append_and_verify.call_count, 2)
+        self.assertEqual(report["unprocessed"], 0)
 
     def test_tavily_title_without_name_requires_structured_person_evidence(self):
         sheets = Mock()

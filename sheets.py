@@ -1,6 +1,9 @@
 """Read the two existing tabs and append verified records to the Instagram tab."""
+from email.utils import parsedate_to_datetime
 import json
 import re
+import time
+import urllib.error
 import urllib.request
 from urllib.parse import quote, urlencode
 
@@ -102,8 +105,28 @@ class Sheets:
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
             data=json.dumps(data).encode() if data is not None else None,
         )
-        with opener.open(request, timeout=30) as response:
-            return json.load(response)
+        for attempt in range(3):
+            try:
+                with opener.open(request, timeout=30) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                if error.code != 429 or attempt == 2:
+                    raise
+                # A quota rejection did not execute the request. Ambiguous writes
+                # are still handled by the existing readback/resume path.
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                if retry_after is None:
+                    delay = 2 ** (attempt + 1)
+                elif retry_after.isdecimal():
+                    delay = int(retry_after)
+                else:
+                    try:
+                        delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+                    except (TypeError, ValueError, OverflowError):
+                        raise error from None
+                if delay > 30:
+                    raise
+                time.sleep(delay)
 
     def values(self, name, cells, render="UNFORMATTED_VALUE"):
         path = "/values/" + quote(tab_range(name, cells), safe="")
