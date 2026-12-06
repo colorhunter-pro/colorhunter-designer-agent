@@ -114,7 +114,7 @@ jobs:
         run: python tavily_source.py
 
   tavily-audit:
-    if: github.event_name == 'workflow_dispatch' && inputs.tavily_audit == true && github.run_attempt == '1'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tavily_audit == true && github.run_attempt == '1'
     permissions:
       contents: read
       id-token: write

@@ -34,6 +34,9 @@ def audit(environ):
     run(config, False, report, HOURLY_LIMIT, tavily_audit=rows)
     metrics = report.get("tavily", {})
     statuses = metrics.get("result_statuses", [])
+    for index, status in enumerate(statuses):
+        if status.startswith("queued_"):
+            statuses[index] = "not_processed_budget" if report["source_budget_exhausted"] else "not_processed_limit"
     for row, status in zip(rows, statuses, strict=True):
         row["outcome"] = status
     if rows:
@@ -44,8 +47,8 @@ def audit(environ):
         "results": len(rows), "statuses": dict(Counter(statuses)),
         "reported_credits": metrics.get("reported_credits", 0), "verified": report["verified"],
     }
-    if not rows:
-        summary["error"] = metrics.get("error") or "tavily_audit_no_results"
+    if "error" in metrics or not metrics.get("completed"):
+        summary["error"] = metrics.get("error") or "tavily_audit_search_not_run"
     state.put(key, summary)
     state.flush()
     return summary
