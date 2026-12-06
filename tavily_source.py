@@ -104,7 +104,7 @@ def portfolio_candidate(row, allowed_hosts, seen):
     return "queued_named" if match else "queued_structured_person", candidate
 
 
-def discover_portfolios(environ, allowed_hosts, report, *, now=None):
+def discover_portfolios(environ, allowed_hosts, report, *, now=None, audit_rows=None):
     """Find evidence pages; the collector establishes identity using their HTML."""
     token = check_scheduled_quota(environ, report)
     hour = int((now or datetime.now(timezone.utc)).timestamp()) // 3600
@@ -131,6 +131,23 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None):
     for row in result["results"]:
         status, candidate = portfolio_candidate(row, allowed_hosts, seen)
         statuses.append(status)
+        if audit_rows is not None:
+            row = row if isinstance(row, dict) else {}
+            title, url = row.get("title"), row.get("url")
+            source = ""
+            if isinstance(url, str):
+                try:
+                    parts = urlsplit(url)
+                    if parts.hostname and parts.scheme in {"http", "https"}:
+                        source = f"{parts.scheme}://{parts.hostname}{parts.path}"[:2000]
+                except ValueError:
+                    pass
+            audit_rows.append({
+                "rank": len(statuses), "source": source,
+                "title": title[:500] if isinstance(title, str) else "",
+                "title_name_matched": bool(isinstance(title, str) and PORTFOLIO_TITLE.match(title)),
+                "preselection": status,
+            })
         if candidate is not None:
             candidates.append(candidate)
     report["unapproved_domain_skipped"] = statuses.count("unapproved_domain")
