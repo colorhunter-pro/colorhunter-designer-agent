@@ -42,6 +42,29 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(record["instagram_url"], PROFILE)
         self.assertRegex(record["verified_at"], r"^\d{4}-\d{2}-\d{2}$")
 
+    def test_missing_robots_on_approved_host_is_cached_for_the_cycle(self):
+        with patch.object(self.collector, "fetch", side_effect=[
+            SourceError("source_http_404"), PUBLIC_PAGE, PUBLIC_PAGE
+        ]) as fetch:
+            self.assertEqual(self.collector.verify(CANDIDATE)["instagram_url"], PROFILE)
+            self.assertEqual(self.collector.verify(CANDIDATE)["instagram_url"], PROFILE)
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_robots_failures_other_than_404_stop_requests(self):
+        for reason in ("source_http_403", "source_http_429", "source_http_503", "source_transport"):
+            with self.subTest(reason=reason):
+                collector = Collector({"studio.example"})
+                with patch.object(collector, "fetch", side_effect=SourceError(reason)) as fetch:
+                    with self.assertRaisesRegex(SourceError, reason):
+                        collector.verify(CANDIDATE)
+                    fetch.assert_called_once()
+
+    def test_unapproved_host_never_requests_robots(self):
+        with patch.object(self.collector, "fetch") as fetch:
+            with self.assertRaisesRegex(SourceError, "source_not_approved"):
+                self.collector.verify({**CANDIDATE, "source_url": "https://unapproved.example/"})
+            fetch.assert_not_called()
+
     def test_robots_wildcard_blocks_page(self):
         with patch.object(self.collector, "fetch", return_value="User-agent: *\nDisallow: /ab*$") as fetch:
             with self.assertRaisesRegex(SourceError, "robots_denied"):

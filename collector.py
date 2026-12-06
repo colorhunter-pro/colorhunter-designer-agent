@@ -142,15 +142,20 @@ class Collector:
 
     def robots(self, origin):
         if origin not in self.rules:
+            rules = urllib.robotparser.RobotFileParser()
             try:
-                rules = urllib.robotparser.RobotFileParser()
                 content = self.fetch(origin + "/robots.txt", origin, "text/plain")
                 if "\ufffd" in content or content.lstrip().startswith("<"):
                     raise SourceError("invalid_robots")
                 rules.parse(content.splitlines())
                 self.rules[origin] = rules, conservative_denials(content)
             except SourceError as error:
-                self.rules[origin] = error
+                if str(error) == "source_http_404":
+                    # RFC 9309 §2.3.1.3. verify() still requires a separately approved host.
+                    rules.parse([])
+                    self.rules[origin] = rules, ()
+                else:
+                    self.rules[origin] = error
         rules = self.rules[origin]
         if isinstance(rules, SourceError):
             raise rules
