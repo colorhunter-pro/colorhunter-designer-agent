@@ -35,13 +35,14 @@ def drain(state, source, prefix, convert, accept, commit, keep_going, metrics):
 
 def store_page(state, source, records, cursor_key, cursor):
     prefix = f"{PREFIX}{source}:"
-    saved = {
-        prefix + record["_source_id"]: record for record in records
-        if prefix + record["_source_id"] not in state.entries
-        or (record.get("city") and not state.entries[prefix + record["_source_id"]].get("city"))
-    }
-    if any(key in state.entries for key in saved):
-        state.put(f"regional-queue-v1:{source}", 0)
+    saved = {}
+    for record in records:
+        key = prefix + record["_source_id"]
+        previous = state.entries.get(key)
+        if previous is not None and record.get("city") and not previous.get("city"):
+            key = prefix + "geo:" + record["_source_id"]
+        if key not in state.entries:
+            saved[key] = record
     state.put_many(saved)
     state.put(cursor_key, cursor)
     state.flush()
