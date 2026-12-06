@@ -8,20 +8,13 @@ from urllib.parse import urlencode
 
 from collector import SourceError, read_url
 from wikidata_source import USER_AGENT
+from search_geography import LEGACY, REGIONS
 from urllib.parse import urlsplit
 
 ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
 ASIA_ENDPOINT = "https://ovp.dresel.systems/api-as/interpreter"
 ALTERNATE_ENDPOINT = "https://overpass.private.coffee/api/interpreter"
 
-# Rotate bounded urban bounding boxes daily. Values are south, west, north, east.
-REGIONS = (
-    (55.55, 37.30, 55.95, 37.95),
-    (59.79, 30.12, 60.07, 30.56),
-    (56.71, 60.42, 56.94, 60.82),
-    (55.69, 48.95, 55.92, 49.31),
-    (54.90, 82.79, 55.15, 83.12),
-)
 
 
 def request_overpass(query, endpoint):
@@ -38,14 +31,17 @@ def request_overpass(query, endpoint):
                 raise SourceError(f"osm_http_{error.code}") from error
 
 
-def discover_studios(*, include_candidates=False, public_directory=False):
+def discover_studios(*, include_candidates=False, public_directory=False, region_index=None):
     day = datetime.now(timezone.utc).date().toordinal()
-    region = REGIONS[day % len(REGIONS)]
+    region = REGIONS[region_index] if region_index is not None else LEGACY[day % len(LEGACY)]
     endpoint = ASIA_ENDPOINT if region[1] >= 60 else ENDPOINT
     bbox = ",".join(map(str, region))
+    scope = '(area.country)' if region_index is not None else ''
+    country = 'area["ISO3166-1"="RU"][admin_level=2]->.country;' if scope else ''
+    output = "out tags;" if scope else "out tags 100;"
     query = (
-        f'[out:json][timeout:10];(nwr["office"="interior_design"]({bbox});'
-        f'nwr["craft"="interior_design"]({bbox}););out tags 100;'
+        f'[out:json][timeout:10];{country}(nwr["office"="interior_design"]({bbox}){scope};'
+        f'nwr["craft"="interior_design"]({bbox}){scope};);{output}'
     )
     try:
         payload = request_overpass(query, endpoint)
