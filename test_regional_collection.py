@@ -69,3 +69,23 @@ class RegionalCollectionTests(unittest.TestCase):
         get.assert_called_once()
         self.assertEqual(report["wikidata"]["discovery_status"], "wikidata_http_429")
         self.assertEqual(report["overture"]["discovery_status"], "overture_unavailable")
+
+    def test_registered_source_uses_shared_queue_and_resume(self):
+        from regional_collection import PREFIX, RegionalSource, store_page
+
+        state = FakeCheckpoint()
+        cursor_key = "regional-discovery-v1:example"
+        record = {"_source_id": "example:1", "name": "Example Studio", "city": "Москва"}
+
+        def fetch():
+            store_page(state, "example", [record], cursor_key, 1)
+
+        source = RegionalSource(
+            "example", "Example", cursor_key, 0, bool, fetch, PREFIX + "example:", lambda lead: lead,
+        )
+        accept = Mock(return_value=True)
+        with patch("regional_collection.regional_sources", return_value=(source,)):
+            collect_regions({}, state, {}, keep_going=lambda: True, accept=accept, commit=lambda: None)
+        accept.assert_called_once_with(record)
+        self.assertEqual(state.entries[cursor_key], 1)
+        self.assertEqual(state.entries["regional-queue-v1:example"], 1)
