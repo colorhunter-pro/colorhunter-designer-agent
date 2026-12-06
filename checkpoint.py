@@ -51,6 +51,15 @@ class EvidenceCache:
         evidence = json.dumps([candidate, options], sort_keys=True).encode()
         digest = hashlib.sha256(evidence).hexdigest()
         key = "evidence-v2:" + digest
+        if options.get("overture_person"):
+            legacy = self.state.entries.get(key, {}) if self.state else {}
+            # Only old attribution failures need the new ownership rules.
+            # Keep completed records and unrelated exclusions in the existing cache.
+            if not legacy or legacy.get("error") == "person_not_confirmed" or (
+                legacy.get("error") == "instagram_link_missing_or_ambiguous"
+                and legacy.get("has_profile_links")
+            ):
+                key = "evidence-v3:" + digest
         if key in self.local:
             self.metrics["memory_hits"] += 1
             cached = self.local[key]
