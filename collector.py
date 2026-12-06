@@ -1,6 +1,5 @@
 """Verify reviewed professional source pages against their linked Instagram profiles."""
 import http.client
-import json
 import re
 import time
 import urllib.error
@@ -10,6 +9,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit
 
+from instagram_evidence import PageEvidence, unique_owner
 from main import normalize_profile
 
 AGENT = "ColorHunterDirectoryProbe"
@@ -46,24 +46,30 @@ class Page(HTMLParser):
         self.words = []
         self.hidden = None
         self.structured = []
+        self.evidence = PageEvidence()
 
     def handle_starttag(self, tag, attrs):
         if tag in {"script", "style", "template"} and self.hidden is None:
             self.hidden = tag
             if tag == "script" and dict(attrs).get("type") == "application/ld+json":
                 self.hidden = "jsonld"
-        if tag == "a" and self.hidden is None:
-            href = dict(attrs).get("href")
-            if href:
-                self.links.append(href)
+        if self.hidden is None:
+            self.evidence.start(tag, attrs)
+            if tag == "a":
+                href = dict(attrs).get("href")
+                if href:
+                    self.links.append(href)
 
     def handle_endtag(self, tag):
         if tag == self.hidden or (tag == "script" and self.hidden == "jsonld"):
             self.hidden = None
+        elif self.hidden is None:
+            self.evidence.end(tag)
 
     def handle_data(self, data):
         if self.hidden is None:
             self.words.append(data)
+            self.evidence.data(data)
         elif self.hidden == "jsonld":
             self.structured.append(data)
 
@@ -93,32 +99,6 @@ def conservative_denials(content):
 
 def words(value):
     return " ".join(re.findall(r"\w+", value.casefold()))
-
-
-def structured_person(scripts, profile):
-    names = set()
-    for script in scripts:
-        try:
-            root = json.loads(script)
-        except (ValueError, RecursionError):
-            continue
-        nodes = root if isinstance(root, list) else [root]
-        if isinstance(root, dict) and isinstance(root.get("@graph"), list):
-            nodes = root["@graph"]
-        for node in nodes:
-            if not isinstance(node, dict) or node.get("@type") != "Person":
-                continue
-            name, job, links = (node.get(field) for field in ("name", "jobTitle", "sameAs"))
-            links = [links] if isinstance(links, str) else links
-            if (isinstance(name, str) and 2 <= len(words(name).split()) <= 5
-                    and isinstance(job, str)
-                    and re.search(r"interior designer|дизайнер интерьер", job.casefold())
-                    and isinstance(links, list)
-                    and profile in {normalize_profile(link) for link in links}):
-                names.add(name.strip())
-    if len(names) != 1:
-        raise SourceError("person_not_confirmed")
-    return names.pop()
 
 
 class Collector:
@@ -181,44 +161,56 @@ class Collector:
                 self.rules[origin] = SourceError("source_suspended")
             raise
 
-        page = Page()
-        page.feed(content)
-        page.close()
-        profiles = set()
-        for link in page.links:
-            try:
-                profile = normalize_profile(urljoin(url, link))
-            except ValueError:
-                continue
-            if profile:
-                profiles.add(profile)
-        profile_error = SourceError("instagram_link_missing_or_ambiguous")
-        profile_error.has_profile_links = bool(profiles)
-        if overture_person:
-            if len(profiles) != 1:
-                raise profile_error
-            candidate = {**candidate, "name": structured_person(page.structured, next(iter(profiles)))}
-        name = words(candidate["name"])
-        page_words = f" {words(' '.join(page.words))} "
-        if not name or f" {name} " not in page_words:
-            error = SourceError("name_not_confirmed")
-            error.has_profile_links = bool(profiles)
-            raise error
-        if discover_profile:
-            if len(profiles) != 1:
-                raise profile_error
-            candidate = {**candidate, "instagram_url": next(iter(profiles))}
-        if profiles != {candidate["instagram_url"]}:
+        return verify_content(candidate, content, discover_profile=discover_profile, overture_person=overture_person)
+
+
+def verify_content(candidate, content, *, discover_profile=False, overture_person=False):
+    """Evaluate HTML that was fetched from an approved source."""
+    url = candidate["source_url"]
+    page = Page()
+    page.feed(content)
+    page.close()
+    profiles = set()
+    for link in page.links:
+        try:
+            profile = normalize_profile(urljoin(url, link))
+        except ValueError:
+            continue
+        if profile:
+            profiles.add(profile)
+    profile_error = SourceError("instagram_link_missing_or_ambiguous")
+    profile_error.has_profile_links = bool(profiles)
+    if overture_person:
+        if not profiles:
             raise profile_error
-        if not overture_person and not re.search(
-            r"interior designer|дизайнер(?:а|ом|ы)? интерьер", page_words
-        ):
-            raise SourceError("profession_not_confirmed")
-        verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
-        verified["_contact_links"] = list(dict.fromkeys(
-            link for link in page.links if link.lower().startswith(("mailto:", "tel:"))
-        ))[:30]
-        company = words(verified.get("company", ""))
-        if not company or f" {company} " not in page_words:
-            verified.pop("company", None)
-        return verified
+        owner = unique_owner(page, profiles, url)
+        if owner is None:
+            error = SourceError("person_not_confirmed")
+            error.has_profile_links = True
+            raise error
+        owner_name, owner_profile = owner
+        candidate = {**candidate, "name": owner_name, "instagram_url": owner_profile}
+    name = words(candidate["name"])
+    page_words = f" {words(' '.join(page.words))} "
+    if not name or f" {name} " not in page_words:
+        error = SourceError("name_not_confirmed")
+        error.has_profile_links = bool(profiles)
+        raise error
+    if discover_profile and not overture_person:
+        if len(profiles) != 1:
+            raise profile_error
+        candidate = {**candidate, "instagram_url": next(iter(profiles))}
+    if not overture_person and profiles != {candidate["instagram_url"]}:
+        raise profile_error
+    if not overture_person and not re.search(
+        r"interior designer|дизайнер(?:а|ом|ы)? интерьер", page_words
+    ):
+        raise SourceError("profession_not_confirmed")
+    verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
+    verified["_contact_links"] = list(dict.fromkeys(
+        link for link in page.links if link.lower().startswith(("mailto:", "tel:"))
+    ))[:30]
+    company = words(verified.get("company", ""))
+    if not company or f" {company} " not in page_words:
+        verified.pop("company", None)
+    return verified
