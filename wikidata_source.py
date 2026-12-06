@@ -5,6 +5,7 @@ import re
 import urllib.error
 from urllib.parse import urlencode, urlsplit
 
+from geography import locality
 from collector import SourceError, read_url
 from main import normalize_profile
 from search_geography import MILLION_CITIES
@@ -15,16 +16,14 @@ USER_AGENT = (
     "(https://github.com/colorhunter-pro/colorhunter-designer-agent)"
 )
 QUERY = """
-SELECT DISTINCT ?person ?name ?handle ?website WHERE {
+SELECT DISTINCT ?person ?name ?handle ?website ?cityLabel WHERE {
   ?person wdt:P31 wd:Q5;
           wdt:P106 wd:Q2133309.
   OPTIONAL { ?person wdt:P2003 ?handle. }
   OPTIONAL { ?person wdt:P856 ?website. }
-  { ?person wdt:P27 wd:Q159. }
-  UNION
-  { ?person wdt:P937/wdt:P17 wd:Q159. }
-  UNION
-  { ?person wdt:P937 wd:Q159. }
+  ?person wdt:P937 ?city.
+  ?city wdt:P17 wd:Q159; rdfs:label ?cityLabel.
+  FILTER(LANG(?cityLabel) = "ru")
   OPTIONAL { ?person rdfs:label ?russianName. FILTER(LANG(?russianName) = "ru") }
   OPTIONAL { ?person rdfs:label ?englishName. FILTER(LANG(?englishName) = "en") }
   BIND(COALESCE(?russianName, ?englishName) AS ?name)
@@ -93,6 +92,9 @@ def prepare_public(bindings):
             "name": name, "source_url": f"https://www.wikidata.org/wiki/{item}",
             "specialization": "Дизайн интерьеров", "_open_data": True, "_source_id": f"wikidata:{item}",
         })
+        city = locality(row.get("cityLabel", {}).get("value"))
+        if city:
+            record.update(city=city, _geography="RU")
         website = row.get("website", {}).get("value", "")
         try:
             parts = urlsplit(website)
@@ -114,18 +116,18 @@ def discover_page(phase, after):
     if phase == 0:
         labels = " ".join(json.dumps(name, ensure_ascii=False) + "@ru" for name, _, _ in MILLION_CITIES)
         geography = f"""
-            VALUES ?cityLabel {{ {labels} }}
-            ?city rdfs:label ?cityLabel; wdt:P17 wd:Q159.
+            VALUES ?locationLabel {{ {labels} }}
+            ?city rdfs:label ?locationLabel; wdt:P17 wd:Q159.
             ?person wdt:P937 ?city.
         """
     else:
         geography = """
-            { ?person wdt:P27 wd:Q159. }
-            UNION { ?person wdt:P937/wdt:P17 wd:Q159. }
-            UNION { ?person wdt:P937 wd:Q159. }
+            ?person wdt:P937 ?city.
+            ?city wdt:P17 wd:Q159; rdfs:label ?locationLabel.
+            FILTER(LANG(?locationLabel) = "ru")
         """
     query = f"""
-        SELECT ?person (SAMPLE(?label) AS ?name) (SAMPLE(?site) AS ?website) WHERE {{
+        SELECT ?person (SAMPLE(?label) AS ?name) (SAMPLE(?site) AS ?website) (SAMPLE(?locationLabel) AS ?cityLabel) WHERE {{
             ?person wdt:P31 wd:Q5; wdt:P106 wd:Q2133309.
             {geography}
             FILTER(STR(?person) > {json.dumps(after)})

@@ -13,9 +13,10 @@ from urllib.parse import unquote, urlsplit
 
 from checkpoint import Checkpoint, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture
+from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
-from professional_directory import public_url, reviewed_location_only
+from professional_directory import public_url
 from regional_collection import collect_regions
 from tavily_source import discover_portfolios
 from wikidata_source import discover
@@ -142,6 +143,10 @@ def reviewed_candidate(raw):
     if instagram:
         candidate["instagram_url"] = instagram
     if raw.get("verification") == "manual_external":
+        city = russian_address(raw.get("country"), raw.get("city"), raw.get("region"))
+        specialization = raw.get("specialization")
+        if city and isinstance(specialization, str) and PROFESSION.search(specialization):
+            candidate.update(city=city, _geography="RU", specialization=specialization)
         if raw.get("verified_at") and not evidence_date(raw):
             return None
         if verified_at := evidence_date(raw):
@@ -169,35 +174,34 @@ REVIEW_QUEUE_HEADERS = [
 
 def load_sheet_review_queue(state_id, token):
     queue = Sheets(state_id, token, DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER)
-    rows = queue.values("Ручная проверка", "A1:I")
-    if not rows or rows[0] != REVIEW_QUEUE_HEADERS:
+    rows = queue.values("Ручная проверка", "A1:N")
+    if not rows or rows[0][:9] != REVIEW_QUEUE_HEADERS:
         raise SheetsError("invalid_manual_review_queue_headers")
     batch = []
     for row in rows[1:]:
         if not row:
             continue
-        if row[0] == "Отклонена":
-            recovered = reviewed_location_only(row)
-            if recovered:
-                batch.append({**recovered, "reviewed": True, "verification": "manual_external",
-                              "source_type": row[6]})
-            continue
         if row[0] != "Подтверждена":
             continue
         padded = row + [""] * (len(REVIEW_QUEUE_HEADERS) - len(row))
-        _, name, company, profile, source, verified_at, source_type, _, _ = padded
+        _, name, company, profile, source, verified_at, source_type, _, _ = padded[:9]
         candidate = {
             "reviewed": True, "verification": "manual_external", "name": name,
             "company": company, "instagram_url": profile, "source_url": source,
             "verified_at": verified_at, "source_type": source_type,
         }
+        for label, field in (("Страна", "country"), ("Город или регион", "city"), ("Специализация", "specialization")):
+            if label in rows[0]:
+                idx = rows[0].index(label)
+                if idx < len(row):
+                    candidate[field] = row[idx]
         if reviewed_candidate(candidate) is None:
             raise SheetsError("invalid_approved_queue_row")
         batch.append(candidate)
     return batch
 
 
-def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None, verify=None, on_manual_review=None):
+def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None, verify=None, on_manual_review=None, qualify=None):
     verify = verify or collector.verify
     records = []
     if deadline is None:
@@ -210,8 +214,6 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
         if candidate is None:
             report["invalid"] += 1
             continue
-        if on_manual_review and "verified_at" in candidate:
-            on_manual_review(raw.get("overture_place_id"), candidate)
         match = seen.match(candidate)
         if match in {"duplicate_instagram", "duplicate_name"}:
             report["duplicate"] += 1
@@ -228,6 +230,10 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
         except SourceError as error:
             report["source_errors"][str(error)] += 1
             continue
+        if qualify and not qualify(verified):
+            continue
+        if on_manual_review and "verified_at" in candidate:
+            on_manual_review(raw.get("overture_place_id"), verified)
         match = seen.match(verified)
         if match == "duplicate_name":
             report["duplicate"] += 1
@@ -347,7 +353,15 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         left = remaining()
         return (left is None or left > 0) and time.monotonic() < deadline
 
+    def qualify(record):
+        if publishable(record):
+            return True
+        report["source_errors"]["geography_or_specialization_unconfirmed"] += 1
+        return False
+
     def accept(record):
+        if not qualify(record):
+            return False
         match = existing.match(record)
         if match in {"duplicate_instagram", "duplicate_name"}:
             report["duplicate"] += 1
@@ -371,7 +385,7 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             break
         select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, remaining(), report,
                deadline=deadline, on_verified=on_verified, verify=verify,
-               on_manual_review=record_manual_review if state else None)
+               on_manual_review=record_manual_review if state else None, qualify=qualify)
         flush()
     report["unprocessed"] = len(batch) - report.get("reviewed_processed", 0)
     if state:
