@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       tavily:
-        description: Run read-only Tavily discovery (up to 10 free credits)
+        description: Alias for tavily_audit
         type: boolean
         default: false
       write:
@@ -82,39 +82,8 @@ jobs:
             python instagram_agent.py --limit "$RUN_LIMIT"
           fi
 
-  tavily:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tavily == true && inputs.tavily_audit != true
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.12'
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        id: auth
-        with:
-          workload_identity_provider: projects/249398660676/locations/global/workloadIdentityPools/colorhunter-github/providers/github-actions
-          service_account: colorhunter-agent@color-hunter-516720.iam.gserviceaccount.com
-          create_credentials_file: false
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/spreadsheets.readonly
-      - name: Search and compare without writing
-        env:
-          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
-          SHEETS_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
-          INSTAGRAM_HEADERS: ${{ vars.INSTAGRAM_HEADERS }}
-          OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
-        run: python tavily_source.py
-
   tavily-audit:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tavily_audit == true && github.run_attempt == '1'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (inputs.tavily_audit == true || inputs.tavily == true) && github.run_attempt == '1'
     permissions:
       contents: read
       id-token: write
