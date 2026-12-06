@@ -12,6 +12,10 @@ on:
         description: Alias for tavily_audit
         type: boolean
         default: false
+      import_review_queue:
+        description: Read only the private manual review queue (enable write to import)
+        type: boolean
+        default: false
       write:
         description: Append verified profiles to the production spreadsheet
         type: boolean
@@ -30,7 +34,7 @@ permissions:
 
 jobs:
   collect:
-    if: github.ref == 'refs/heads/main' && inputs.tavily != true && inputs.tavily_audit != true && (github.event_name != 'schedule' || github.run_attempt == '1')
+    if: github.ref == 'refs/heads/main' && (inputs.import_review_queue == true || (inputs.tavily != true && inputs.tavily_audit != true)) && (github.event_name != 'schedule' || github.run_attempt == '1')
     permissions:
       contents: read
       id-token: write
@@ -48,7 +52,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Overture reader
-        if: vars.INSTAGRAM_ENABLE_OVERTURE != 'false' && env.OVERTURE_STATE != ''
+        if: inputs.import_review_queue != true && vars.INSTAGRAM_ENABLE_OVERTURE != 'false' && env.OVERTURE_STATE != ''
         run: python -m pip install --disable-pip-version-check --quiet duckdb==1.4.3
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         id: auth
@@ -69,7 +73,8 @@ jobs:
           INSTAGRAM_OVERTURE_RELEASE: ${{ vars.INSTAGRAM_OVERTURE_RELEASE }}
           INSTAGRAM_ENABLE_OSM: ${{ vars.INSTAGRAM_ENABLE_OSM || 'true' }}
           INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA || 'true' }}
-          INSTAGRAM_ENABLE_TAVILY: ${{ (github.event_name == 'schedule' || inputs.write == true) && 'true' || 'false' }}
+          INSTAGRAM_IMPORT_REVIEW_QUEUE: ${{ inputs.import_review_queue == true && 'true' || 'false' }}
+          INSTAGRAM_ENABLE_TAVILY: ${{ vars.INSTAGRAM_ENABLE_TAVILY == 'true' && (github.event_name == 'schedule' || inputs.write == true) && 'true' || 'false' }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
@@ -83,7 +88,7 @@ jobs:
           fi
 
   tavily-audit:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (inputs.tavily_audit == true || inputs.tavily == true) && github.run_attempt == '1'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.import_review_queue != true && (inputs.tavily_audit == true || inputs.tavily == true) && github.run_attempt == '1'
     permissions:
       contents: read
       id-token: write

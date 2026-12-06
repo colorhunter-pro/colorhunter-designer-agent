@@ -218,7 +218,7 @@ class RunTests(unittest.TestCase):
         batch = [{**CANDIDATE, "name": f"Designer {i}", "instagram_url": f"https://instagram.com/example_{i}"}
                  for i in range(55)]
         report, _, sheets, _ = self.execute([(set(), set())] * 12, batch, write=True)
-        self.assertEqual(report["inserted"], 50)
+        self.assertEqual(report["inserted"], 50, report)
         self.assertEqual(report["unprocessed"], 5)
         sizes = [len(item.args[0]) for item in sheets.append_and_verify.call_args_list]
         self.assertEqual(sizes, [5] * 10)
@@ -246,6 +246,30 @@ class RunTests(unittest.TestCase):
 
 
 class IndependentSourcesTests(unittest.TestCase):
+    def test_private_queue_imports_only_approved_profiles_without_discovery(self):
+        names = [f"Дизайнер {number}" for number in range(52)]
+        rows = [instagram_agent.REVIEW_QUEUE_HEADERS, ["На проверке"]]
+        for number, name in enumerate(names):
+            rows.append(["Подтверждена", name, "", f"https://www.instagram.com/test{number}/",
+                         SOURCE, "2026-01-01", "studio", "", "Личная ссылка на странице автора"])
+        sheets, queue = Mock(), Mock()
+        sheets.snapshot.side_effect = [(set(), Identities()) for _ in range(11)]
+        sheets.append_and_verify.side_effect = len
+        queue.values.return_value = rows
+        report = {"source_errors": instagram_agent.Counter(), "identity_checks": instagram_agent.Counter(),
+                  "verified": 0, "inserted": 0, "duplicate": 0, "invalid": 0}
+        environ = {"SPREADSHEET_ID": "production", "INSTAGRAM_STATE_SPREADSHEET_ID": "private",
+                   "INSTAGRAM_IMPORT_REVIEW_QUEUE": "true", "INSTAGRAM_ENABLE_TAVILY": "true"}
+        with patch.object(instagram_agent, "Sheets", side_effect=[sheets, queue]), \
+                patch.object(instagram_agent, "reviewed_batch") as discovery, \
+                patch.object(Collector, "fetch") as fetch:
+            instagram_agent.run(environ, True, report)
+        discovery.assert_not_called()
+        fetch.assert_not_called()
+        self.assertEqual(report["inserted"], 50, report)
+        self.assertEqual(sheets.append_and_verify.call_count, 10)
+        self.assertEqual(report["unprocessed"], 2)
+
     def test_tavily_title_without_name_requires_structured_person_evidence(self):
         sheets = Mock()
         sheets.snapshot.return_value = (set(), Identities())
