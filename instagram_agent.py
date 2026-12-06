@@ -153,6 +153,35 @@ def reviewed_candidate(raw):
     return candidate
 
 
+REVIEW_QUEUE_HEADERS = [
+    "Статус", "Имя и фамилия", "Студия", "Instagram", "URL доказательства",
+    "Дата проверки", "Тип источника", "URL зацепки", "Заметка проверки",
+]
+
+
+def load_sheet_review_queue(state_id, token):
+    queue = Sheets(state_id, token, DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER)
+    rows = queue.values("Ручная проверка", "A1:I")
+    if not rows or rows[0] != REVIEW_QUEUE_HEADERS:
+        raise SheetsError("invalid_manual_review_queue_headers")
+    batch = []
+    for row in rows[1:]:
+        if not row or row[0] != "Подтверждена":
+            continue
+        if len(row) != len(REVIEW_QUEUE_HEADERS) or not isinstance(row[8], str) or not row[8].strip():
+            raise SheetsError("approved_queue_row_requires_evidence_note")
+        _, name, company, profile, source, verified_at, source_type, _, _ = row
+        candidate = {
+            "reviewed": True, "verification": "manual_external", "name": name,
+            "company": company, "instagram_url": profile, "source_url": source,
+            "verified_at": verified_at, "source_type": source_type,
+        }
+        if reviewed_candidate(candidate) is None:
+            raise SheetsError("invalid_approved_queue_row")
+        batch.append(candidate)
+    return batch
+
+
 def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=None, verify=None, on_manual_review=None):
     verify = verify or collector.verify
     records = []
@@ -240,9 +269,16 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
     state_id = environ.get("INSTAGRAM_STATE_SPREADSHEET_ID")
     if state_id and state_id == environ.get("SPREADSHEET_ID"):
         raise SheetsError("checkpoint_requires_separate_spreadsheet")
-    state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
+    queue_only = environ.get("INSTAGRAM_IMPORT_REVIEW_QUEUE") == "true"
+    if queue_only:
+        if not state_id:
+            raise SheetsError("manual_review_queue_requires_state_spreadsheet")
+        batch = load_sheet_review_queue(state_id, sheets.token)
+        collector, automatic, state = Collector(set()), {}, None
+    else:
+        state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
+        batch, collector, automatic = reviewed_batch(environ, report, tavily_audit=tavily_audit)
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
-    batch, collector, automatic = reviewed_batch(environ, report, tavily_audit=tavily_audit)
 
     def verify(candidate, **options):
         if state:
@@ -317,7 +353,7 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
             if lead and lead["verification_status"] != "confirmed":
                 state.put(key, {**lead, "verification_status": "confirmed",
                                 "verification_evidence": enrich_contacts(candidate)})
-    if environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         if state:
             try:
                 collect_overture(environ, state, collector.allowed_hosts, verify, accept, report,
