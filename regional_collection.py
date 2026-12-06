@@ -11,8 +11,6 @@ from search_geography import REGIONS
 from wikidata_source import discover_page
 
 PREFIX = "regional-record-v1:"
-# Bound public Overpass use per hourly run. Other sources can continue independently.
-OSM_REQUEST_LIMIT = 12
 
 
 def drain(state, source, prefix, convert, accept, commit, keep_going, metrics):
@@ -114,10 +112,6 @@ def collect_regions(environ, state, report, *, keep_going, accept, commit):
                 break
             metrics = report[source]
             if source == "openstreetmap":
-                if metrics["cycles"] >= OSM_REQUEST_LIMIT:
-                    metrics["discovery_status"] = "provider_request_budget"
-                    pending.remove(source)
-                    continue
                 remaining = next_osm_request - time.monotonic()
                 if remaining > 0 and len(pending) > 1:
                     continue
