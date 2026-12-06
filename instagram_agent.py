@@ -49,7 +49,7 @@ def load_reviewed_queue(environ):
     return batch
 
 
-def reviewed_batch(environ, report=None):
+def reviewed_batch(environ, report=None, *, tavily_audit=None):
     if report is None:
         report = {"source_errors": Counter()}
     hosts = set(environ.get("INSTAGRAM_ALLOWED_HOSTS", "").lower().split())
@@ -64,7 +64,7 @@ def reviewed_batch(environ, report=None):
     if environ.get("INSTAGRAM_ENABLE_OSM") == "true":
         jobs["openstreetmap"] = lambda: discover_studios(include_candidates=True), ()
     if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
-        jobs["tavily"] = tavily_candidates, (environ, approved_hosts)
+        jobs["tavily"] = tavily_candidates, (environ, approved_hosts, tavily_audit)
 
     batch = []
     automatic = {}
@@ -91,9 +91,11 @@ def reviewed_batch(environ, report=None):
     return batch, Collector(approved_hosts), automatic
 
 
-def tavily_candidates(environ, hosts):
+def tavily_candidates(environ, hosts, audit_rows=None):
     metrics = dict.fromkeys(("attempted", "completed", "reported_credits", "evidence_candidates", "verified"), 0)
     try:
+        if audit_rows is not None:
+            return discover_portfolios(environ, hosts, metrics, audit_rows=audit_rows), metrics
         return discover_portfolios(environ, hosts, metrics), metrics
     except SourceError as error:
         metrics["error"] = str(error)
@@ -221,7 +223,7 @@ def enrich_contacts(record):
     return result
 
 
-def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
+def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=None):
     sheets = Sheets(
         environ.get("SPREADSHEET_ID", ""),
         environ.get("SHEETS_ACCESS_TOKEN", ""),
@@ -240,7 +242,7 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
         raise SheetsError("checkpoint_requires_separate_spreadsheet")
     state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
-    batch, collector, automatic = reviewed_batch(environ, report)
+    batch, collector, automatic = reviewed_batch(environ, report, tavily_audit=tavily_audit)
 
     def verify(candidate, **options):
         if state:
@@ -327,19 +329,29 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
 
     for source, candidates in automatic.items():
         metrics = report[source]
+        statuses = metrics.get("result_statuses", [])
+        positions = iter(index for index, status in enumerate(statuses) if status.startswith("queued_"))
         for candidate in candidates:
             if not keep_going():
                 break
+            position = next(positions, None)
             if urlsplit(candidate["source_url"]).netloc.lower() not in collector.allowed_hosts:
                 metrics["unapproved_domain_skipped"] = metrics.get("unapproved_domain_skipped", 0) + 1
+                if position is not None:
+                    statuses[position] = "unapproved_domain"
                 continue
             try:
-                verified = verify(candidate, discover_profile=True, overture_person=(source == "openstreetmap"))
+                verified = verify(candidate, discover_profile=True, overture_person=("name" not in candidate))
             except SourceError as error:
                 rejected = metrics.setdefault("rejected", Counter())
                 rejected[str(error)] += 1
+                if position is not None:
+                    statuses[position] = str(error)
                 continue
-            if accept(verified):
+            accepted = accept(verified)
+            if position is not None:
+                statuses[position] = "verified" if accepted else "duplicate_identity"
+            if accepted:
                 metrics["verified"] = metrics.get("verified", 0) + 1
     flush()
     report["source_budget_exhausted"] = time.monotonic() >= deadline
@@ -376,6 +388,8 @@ def main():
         report["verified_per_runtime_hour"] = round(report["verified"] * 3600 / elapsed, 2)
         if "tavily" in report:
             tavily = report["tavily"]
+            if "result_statuses" in tavily:
+                tavily["result_status_counts"] = dict(Counter(tavily.pop("result_statuses")))
             tavily["verified_per_query"] = round(tavily["verified"] / tavily["completed"], 3) if tavily["completed"] else None
         if report["write_status"] == "unconfirmed":
             report["confirmed_before_unverified_write"] = report["inserted"]

@@ -246,6 +246,28 @@ class RunTests(unittest.TestCase):
 
 
 class IndependentSourcesTests(unittest.TestCase):
+    def test_tavily_title_without_name_requires_structured_person_evidence(self):
+        sheets = Mock()
+        sheets.snapshot.return_value = (set(), Identities())
+        report = {"source_errors": instagram_agent.Counter(), "identity_checks": instagram_agent.Counter(),
+                  "verified": 0, "inserted": 0}
+        candidates = [{"source_url": SOURCE}, {"source_url": "https://studio.example/team"}]
+
+        def discovery(environ, hosts, metrics):
+            metrics["result_statuses"] = ["queued_structured_person", "queued_structured_person"]
+            return candidates
+
+        person = {"@type": "Person", "name": RECORD["name"], "jobTitle": "Interior designer", "sameAs": PROFILE}
+        structured_page = PUBLIC_PAGE + f'<script type="application/ld+json">{json.dumps(person)}</script>'
+        with patch.object(instagram_agent, "Sheets", return_value=sheets), \
+                patch.object(instagram_agent, "discover_portfolios", side_effect=discovery), \
+                patch.object(Collector, "fetch", side_effect=["User-agent: *", structured_page, PUBLIC_PAGE]):
+            instagram_agent.run({"INSTAGRAM_ENABLE_TAVILY": "true", "INSTAGRAM_ALLOWED_HOSTS": "studio.example"},
+                                False, report)
+        self.assertEqual(report["tavily"]["result_statuses"], ["verified", "person_not_confirmed"])
+        self.assertEqual(report["verified"], 1)
+        sheets.append_and_verify.assert_not_called()
+
     def test_empty_allowlist_keeps_independent_sources_and_reviewed_queue(self):
         manual = {**CANDIDATE, "verification": "manual_external", "verified_at": "2026-01-01"}
         environ = {

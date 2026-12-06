@@ -77,7 +77,34 @@ def check_scheduled_quota(environ, report):
     return token
 
 
-def discover_portfolios(environ, allowed_hosts, report, *, now=None):
+def portfolio_candidate(row, allowed_hosts, seen):
+    url = row.get("url") if isinstance(row, dict) else None
+    if not isinstance(url, str) or any(char.isspace() or ord(char) < 32 for char in url):
+        return "invalid_url", None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "invalid_url", None
+    if (parts.scheme != "https" or not parts.hostname or parts.netloc.lower() != parts.hostname.lower()):
+        return "invalid_url", None
+    if parts.hostname.lower() in {"instagram.com", "www.instagram.com"}:
+        return "instagram_is_not_evidence", None
+    if parts.query or parts.fragment:
+        return "noncanonical_url", None
+    if parts.hostname.lower() not in allowed_hosts:
+        return "unapproved_domain", None
+    if url in seen:
+        return "duplicate_url", None
+    seen.add(url)
+    title = row.get("title")
+    match = PORTFOLIO_TITLE.match(title) if isinstance(title, str) else None
+    candidate = {"source_url": url}
+    if match:
+        candidate["name"] = match[1]
+    return "queued_named" if match else "queued_structured_person", candidate
+
+
+def discover_portfolios(environ, allowed_hosts, report, *, now=None, audit_rows=None):
     """Find evidence pages; the collector establishes identity using their HTML."""
     token = check_scheduled_quota(environ, report)
     hour = int((now or datetime.now(timezone.utc)).timestamp()) // 3600
@@ -100,23 +127,30 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None):
     candidates = []
     seen = set()
     report["results"] = len(result["results"])
+    statuses = report["result_statuses"] = []
     for row in result["results"]:
-        title, url = row.get("title"), row.get("url")
-        if not isinstance(title, str) or not isinstance(url, str):
-            continue
-        name = PORTFOLIO_TITLE.match(title)
-        try:
-            parts = urlsplit(url)
-        except ValueError:
-            continue
-        if (not name or parts.scheme != "https" or not parts.hostname or parts.username is not None
-                or normalize_profile(url) or parts.hostname.lower() in {"instagram.com", "www.instagram.com"}
-                or (domains and parts.netloc.lower() not in domains)):
-            continue
-        if parts.query or parts.fragment or url in seen:
-            continue
-        seen.add(url)
-        candidates.append({"name": name[1], "source_url": url})
+        status, candidate = portfolio_candidate(row, allowed_hosts, seen)
+        statuses.append(status)
+        if audit_rows is not None:
+            row = row if isinstance(row, dict) else {}
+            title, url = row.get("title"), row.get("url")
+            source = ""
+            if isinstance(url, str):
+                try:
+                    parts = urlsplit(url)
+                    if parts.hostname and parts.scheme in {"http", "https"}:
+                        source = f"{parts.scheme}://{parts.hostname}{parts.path}"[:2000]
+                except ValueError:
+                    pass
+            audit_rows.append({
+                "rank": len(statuses), "source": source,
+                "title": title[:500] if isinstance(title, str) else "",
+                "title_name_matched": bool(isinstance(title, str) and PORTFOLIO_TITLE.match(title)),
+                "preselection": status,
+            })
+        if candidate is not None:
+            candidates.append(candidate)
+    report["unapproved_domain_skipped"] = statuses.count("unapproved_domain")
     report["evidence_candidates"] = len(candidates)
     return candidates
 
