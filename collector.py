@@ -161,7 +161,7 @@ class Collector:
             raise rules
         return rules
 
-    def verify(self, candidate, *, discover_profile=False, overture_person=False):
+    def verify(self, candidate, *, discover_profile=False, overture_person=False, optional_profile=False):
         url = candidate["source_url"]
         origin = source_origin(url, self.allowed_hosts)
         rules, denials = self.robots(origin)
@@ -208,11 +208,14 @@ class Collector:
             if len(profiles) != 1:
                 raise profile_error
             candidate = {**candidate, "instagram_url": next(iter(profiles))}
-        if profiles != {candidate["instagram_url"]}:
-            raise profile_error
-        if not overture_person and not re.search(
-            r"interior designer|дизайнер(?:а|ом|ы)? интерьер", page_words
-        ):
+        if candidate.get("instagram_url") and profiles != {candidate["instagram_url"]}:
+            if not optional_profile:
+                raise profile_error
+            candidate = {field: value for field, value in candidate.items() if field != "instagram_url"}
+        profession = r"interior designer|дизайнер(?:а|ом|ы)? интерьер"
+        if candidate.get("_studio"):
+            profession += r"|interior design|дизайн(?:а)? интерьер"
+        if not overture_person and not re.search(profession, page_words):
             raise SourceError("profession_not_confirmed")
         verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
         verified["_contact_links"] = list(dict.fromkeys(
