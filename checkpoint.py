@@ -38,23 +38,51 @@ class Checkpoint:
             raise SheetsError("unconfirmed_checkpoint_write")
         self.dirty.clear()
 
+class EvidenceCache:
+    """Reuse exact decisions within a run and, with a checkpoint, across runs."""
+
+    def __init__(self, state=None, *, queue_review=False):
+        self.state = state
+        self.local = {}
+        self.queue_review = queue_review
+        self.metrics = dict.fromkeys(("memory_hits", "checkpoint_hits", "checks", "review_queued"), 0)
+
     def verify(self, collector, candidate, **options):
         evidence = json.dumps([candidate, options], sort_keys=True).encode()
-        key = "evidence-v2:" + hashlib.sha256(evidence).hexdigest()
-        cached = self.entries.get(key)
-        if cached is not None:
-            if "error" in cached:
-                raise SourceError(cached["error"])
-            return cached["record"]
-        try:
-            record = collector.verify(candidate, **options)
-        except SourceError as error:
-            reason = str(error)
-            if reason in {
-                "robots_denied", "name_not_confirmed", "profession_not_confirmed",
-                "instagram_link_missing_or_ambiguous", "person_not_confirmed",
-            }:
-                self.put(key, {"error": reason})
-            raise
-        self.put(key, {"record": record})
-        return record
+        digest = hashlib.sha256(evidence).hexdigest()
+        key = "evidence-v2:" + digest
+        if key in self.local:
+            self.metrics["memory_hits"] += 1
+            cached = self.local[key]
+        elif self.state and key in self.state.entries:
+            self.metrics["checkpoint_hits"] += 1
+            cached = self.state.entries[key]
+        else:
+            self.metrics["checks"] += 1
+            try:
+                cached = {"record": collector.verify(candidate, **options)}
+            except SourceError as error:
+                reason = str(error)
+                cached = {"error": reason}
+                if hasattr(error, "has_profile_links"):
+                    cached["has_profile_links"] = error.has_profile_links
+            if self.state and (
+                "record" in cached or cached["error"] in {
+                    "robots_denied", "name_not_confirmed", "profession_not_confirmed",
+                    "instagram_link_missing_or_ambiguous", "person_not_confirmed",
+                }
+            ):
+                self.state.put(key, cached)
+        self.local[key] = cached
+        if "error" in cached:
+            reason = cached["error"]
+            needs_review = cached.get("has_profile_links") or reason in {
+                "person_not_confirmed", "profession_not_confirmed",
+            }
+            if self.queue_review and self.state and needs_review:
+                review_key = "semantic-review-v1:" + digest
+                if review_key not in self.state.entries:
+                    self.state.put(review_key, {"candidate": candidate, "reason": reason, "status": "pending"})
+                    self.metrics["review_queued"] += 1
+            raise SourceError(reason)
+        return cached["record"]

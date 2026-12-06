@@ -180,7 +180,7 @@ class SheetsTests(unittest.TestCase):
 
 class RunTests(unittest.TestCase):
     def execute(self, snapshots, batch, *, write=False, append_error=None):
-        collector = Mock(allowed_hosts={"studio.example"})
+        collector = Mock(allowed_hosts={"studio.example"}, requests={})
         collector.verify.side_effect = lambda candidate: {**RECORD, **candidate}
         sheets = Mock()
         sheets.snapshot.side_effect = [(target, Identities(existing)) for target, existing in snapshots]
