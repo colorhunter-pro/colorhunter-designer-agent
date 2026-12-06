@@ -194,14 +194,19 @@ class Collector:
         if not name or f" {name} " not in page_words:
             raise SourceError("name_not_confirmed")
         if discover_profile:
-            if not overture_person and not re.search(r"дизайн(?:ер(?:а|ом|ы)?|а)? интерьер", page_words):
-                raise SourceError("profession_not_confirmed")
             if len(profiles) != 1:
                 raise SourceError("instagram_link_missing_or_ambiguous")
             candidate = {**candidate, "instagram_url": next(iter(profiles))}
         if profiles != {candidate["instagram_url"]}:
             raise SourceError("instagram_link_missing_or_ambiguous")
+        if not overture_person and not re.search(
+            r"interior designer|дизайнер(?:а|ом|ы)? интерьер", page_words
+        ):
+            raise SourceError("profession_not_confirmed")
         verified = {**candidate, "verified_at": datetime.now(timezone.utc).date().isoformat()}
+        verified["_contact_links"] = list(dict.fromkeys(
+            link for link in page.links if link.lower().startswith(("mailto:", "tel:"))
+        ))[:30]
         company = words(verified.get("company", ""))
         if not company or f" {company} " not in page_words:
             verified.pop("company", None)

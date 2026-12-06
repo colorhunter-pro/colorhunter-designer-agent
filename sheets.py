@@ -166,10 +166,20 @@ class Sheets:
 
     def append_and_verify(self, records):
         fields = {header: field for field, header in self.headers.items()}
+        follower_header = self.headers.get("followers", DEFAULT_HEADERS["followers"])
+        if follower_header in self.target_header:
+            if self.target_header.count(follower_header) != 1 or self.target_header.index(follower_header) != 17:
+                raise SheetsError("followers_column_mismatch")
+            fields[follower_header] = "followers"
+        elif any("followers" in record for record in records):
+            raise SheetsError("followers_column_missing")
         rows = []
         for record in records:
             handle = "@" + record["instagram_url"].rstrip("/").rsplit("/", 1)[-1]
             values = {**record, "instagram_handle": handle}
+            followers = values.get("followers")
+            if type(followers) is not int or followers < 0:
+                values["followers"] = ""
             rows.append([values.get(fields.get(header), "") for header in self.target_header])
         last_column = column(len(self.target_header))
         path = "/values/" + quote(tab_range(TARGET, f"A1:{last_column}"), safe="") + ":append"

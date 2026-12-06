@@ -29,7 +29,7 @@ HEADERS = {
     "name": "Имя", "instagram_url": "Instagram", "source_url": "Источник",
     "verified_at": "Проверено", "phone": "Телефон",
 }
-PUBLIC_PAGE = f'<h1>Example Designer</h1><a href="{PROFILE}">Instagram</a>'
+PUBLIC_PAGE = f'<h1>Example Designer</h1><p>Interior designer</p><a href="{PROFILE}">Instagram</a>'
 
 
 class SourceTests(unittest.TestCase):
@@ -148,11 +148,11 @@ class SheetsTests(unittest.TestCase):
         response = {"updates": {"updatedRange": f"'{TARGET}'!A4:W4", "updatedRows": 1}}
         with patch.object(sheets, "request", return_value=response) as append:
             with patch.object(sheets, "values", side_effect=lambda *args: append.call_args.args[2]["values"]):
-                self.assertEqual(sheets.append_and_verify([RECORD]), 1)
+                self.assertEqual(sheets.append_and_verify([{**RECORD, "followers": 123}]), 1)
         row = append.call_args.args[2]["values"][0]
         self.assertEqual({i + 1: value for i, value in enumerate(row) if value}, {
             1: "Example Designer", 9: "@example_designer", 16: PROFILE,
-            22: "2026-01-01", 23: SOURCE,
+            18: 123, 22: "2026-01-01", 23: SOURCE,
         })
 
     def test_snapshot_merges_target_url_and_handle_columns(self):
@@ -187,7 +187,7 @@ class RunTests(unittest.TestCase):
         sheets.append_and_verify.side_effect = append_error or (lambda rows: len(rows))
         output = io.StringIO()
         with patch.object(instagram_agent, "Sheets", return_value=sheets):
-            with patch.object(instagram_agent, "reviewed_batch", return_value=(batch, collector)) as feed:
+            with patch.object(instagram_agent, "reviewed_batch", return_value=(batch, collector, {})) as feed:
                 with patch("sys.argv", ["instagram_agent.py"] + (["--write"] if write else [])):
                     with redirect_stdout(output):
                         exit_code = instagram_agent.main()
@@ -221,7 +221,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["inserted"], 50)
         self.assertEqual(report["unprocessed"], 5)
         sizes = [len(item.args[0]) for item in sheets.append_and_verify.call_args_list]
-        self.assertEqual(sizes[0], 1)
+        self.assertEqual(sizes, [5] * 10)
         self.assertEqual(sum(sizes), 50)
         self.assertLessEqual(max(sizes), instagram_agent.WRITE_BATCH_SIZE)
 
@@ -255,22 +255,40 @@ class IndependentSourcesTests(unittest.TestCase):
         from collections import Counter
         report = {"source_errors": Counter(), "identity_checks": Counter(), "duplicate": 0, "invalid": 0}
         with patch.object(instagram_agent, "discover", return_value=([], {"bindings": 1})) as wikidata:
-            with patch.object(instagram_agent, "discover_studios", return_value={"studio_leads": 2}) as osm:
-                batch, collector = instagram_agent.reviewed_batch(environ, report)
+            with patch.object(instagram_agent, "discover_studios", return_value=([], {"studio_leads": 2})) as osm:
+                batch, collector, _ = instagram_agent.reviewed_batch(environ, report)
         with patch.object(collector, "fetch") as fetch:
             records = instagram_agent.select(batch, collector, Identities(), 50, report)
         wikidata.assert_called_once_with(set())
-        osm.assert_called_once()
+        osm.assert_called_once_with(include_candidates=True)
         fetch.assert_not_called()
         self.assertEqual(records, [RECORD])
         self.assertEqual(report["unapproved_domain_skipped"], 1)
 
-    def test_tavily_checks_quota_without_searching_when_no_domains_are_approved(self):
-        report = {}
-        with patch.object(instagram_agent, "check_scheduled_quota") as usage:
-            with patch.object(instagram_agent, "discover_portfolios") as search:
-                records = instagram_agent.supplement_with_tavily({}, Collector(set()), Identities(), 50, report)
-        usage.assert_called_once()
-        search.assert_not_called()
-        self.assertEqual(records, [])
-        self.assertEqual(report["tavily"]["search_skipped"], "no_approved_domains")
+    def test_tavily_searches_without_an_approved_domain_but_fetches_no_sites(self):
+        candidate = {"source_url": SOURCE, "name": RECORD["name"]}
+        sheets = Mock()
+        sheets.snapshot.return_value = (set(), Identities())
+        report = {"source_errors": instagram_agent.Counter(), "identity_checks": instagram_agent.Counter(),
+                  "verified": 0, "inserted": 0}
+        with patch.object(instagram_agent, "Sheets", return_value=sheets):
+            with patch.object(instagram_agent, "discover_portfolios", return_value=[candidate]) as search:
+                with patch.object(Collector, "fetch") as fetch:
+                    instagram_agent.run({"INSTAGRAM_ENABLE_TAVILY": "true"}, True, report)
+        self.assertEqual(search.call_args.args[1], set())
+        fetch.assert_not_called()
+        sheets.append_and_verify.assert_not_called()
+        self.assertEqual(report["tavily"]["unapproved_domain_skipped"], 1)
+
+    def test_contacts_are_enriched_from_unambiguous_evidence(self):
+        enriched = instagram_agent.enrich_contacts({
+            **RECORD, "_contact_links": ["mailto:studio%40example.com", "tel:+1-234-567-8901",
+                                        "tel:+1-234-567-8902"],
+        })
+        self.assertEqual(enriched, {**RECORD, "email": "studio@example.com"})
+
+    def test_only_manually_verified_integer_follower_counts_are_accepted(self):
+        manual = {**CANDIDATE, "verification": "manual_external", "verified_at": "2026-01-01"}
+        for count in (True, "unknown", -1, None):
+            self.assertNotIn("followers", instagram_agent.reviewed_candidate({**manual, "followers": count}))
+        self.assertEqual(instagram_agent.reviewed_candidate({**manual, "followers": 0})["followers"], 0)

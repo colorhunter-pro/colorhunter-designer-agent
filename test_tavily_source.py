@@ -68,3 +68,15 @@ class TavilyTests(unittest.TestCase):
         payload = request.call_args.args[2]
         self.assertEqual((payload["search_depth"], payload["max_results"]), ("basic", 20))
         self.assertFalse(payload["auto_parameters"])
+
+
+    def test_empty_allowlist_uses_basic_open_discovery(self):
+        account = {"current_plan": "Researcher", "plan_limit": 1000, "plan_usage": 999,
+                   "paygo_usage": 0, "paygo_limit": 0}
+        result = {"usage": {"credits": 1}, "results": [
+            {"url": "https://studio.example/anna", "title": "Анна Пример — дизайнер интерьера"},
+        ]}
+        with patch("tavily_source.request", side_effect=[{"account": account}, result]) as request:
+            candidates = discover_portfolios({"TAVILY_API_KEY": "test-key"}, set(), {})
+        self.assertEqual(candidates, [{"name": "Анна Пример", "source_url": "https://studio.example/anna"}])
+        self.assertNotIn("include_domains", request.call_args.args[2])

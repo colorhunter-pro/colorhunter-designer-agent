@@ -40,7 +40,7 @@ class Checkpoint:
 
     def verify(self, collector, candidate, **options):
         evidence = json.dumps([candidate, options], sort_keys=True).encode()
-        key = "evidence-v1:" + hashlib.sha256(evidence).hexdigest()
+        key = "evidence-v2:" + hashlib.sha256(evidence).hexdigest()
         cached = self.entries.get(key)
         if cached is not None:
             if "error" in cached:
