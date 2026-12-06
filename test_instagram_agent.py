@@ -339,8 +339,8 @@ class IndependentSourcesTests(unittest.TestCase):
                 batch, collector, _ = instagram_agent.reviewed_batch(environ, report)
         with patch.object(collector, "fetch") as fetch:
             records = instagram_agent.select(batch, collector, Identities(), 50, report)
-        wikidata.assert_called_once_with(set())
-        osm.assert_called_once_with(include_candidates=True)
+        wikidata.assert_called_once_with(set(), public_directory=True)
+        osm.assert_called_once_with(include_candidates=True, public_directory=True)
         fetch.assert_not_called()
         self.assertEqual(records, [RECORD])
         self.assertEqual(report["unapproved_domain_skipped"], 1)

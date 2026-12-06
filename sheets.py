@@ -8,7 +8,7 @@ from collector import opener
 from main import normalize_profile
 from identity import Identities
 
-TARGET = "Дизайнеры Instagram"
+TARGET = "Дизайнеры — общая база"
 OTHER_TAB = "Дизайнеры России"
 DEFAULT_HEADERS = {
     "name": "Имя и фамилия",
@@ -45,6 +45,18 @@ def column(index):
 
 def tab_range(title, cells):
     return "'" + title.replace("'", "''") + "'!" + cells
+
+
+def source_identity(value):
+    if not isinstance(value, str):
+        return None
+    if gers := re.search(r"GERS: ([\da-f-]{36})", value):
+        return gers[1]
+    if wikidata := re.match(r"https://www\.wikidata\.org/wiki/(Q[1-9]\d*)(?:\s|$)", value):
+        return "wikidata:" + wikidata[1]
+    if osm := re.match(r"https://www\.openstreetmap\.org/((?:node|way|relation)/[1-9]\d*)(?:\s|$)", value):
+        return "osm:" + osm[1]
+    return None
 
 
 def profile_in_cell(value):
@@ -184,8 +196,7 @@ class Sheets:
                 company = row[company_offset] if company_offset < len(row) else ""
                 site = sites[offset][0] if offset < len(sites) and sites[offset] else None
                 source = sources[offset][0] if offset < len(sources) and sources[offset] else ""
-                gers = re.search(r"GERS: ([\da-f-]{36})", source) if isinstance(source, str) else None
-                index.add(name, company, website=site, source_id=gers[1] if gers else None)
+                index.add(name, company, website=site, source_id=source_identity(source))
                 if title == TARGET and (name or company):
                     index.target_count += 1
         index.target_count = max(index.target_count, len(target_profiles))

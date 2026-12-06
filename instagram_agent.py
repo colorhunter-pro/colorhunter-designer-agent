@@ -61,9 +61,9 @@ def reviewed_batch(environ, report=None, *, tavily_audit=None):
     report["source_policy"] = {"approved_hosts": len(approved_hosts), "ignored_entries": len(hosts - approved_hosts)}
     jobs = {"reviewed_queue": (load_reviewed_queue, (environ,))}
     if environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true":
-        jobs["wikidata"] = discover, (approved_hosts,)
+        jobs["wikidata"] = lambda: discover(approved_hosts, public_directory=True), ()
     if environ.get("INSTAGRAM_ENABLE_OSM") == "true":
-        jobs["openstreetmap"] = lambda: discover_studios(include_candidates=True), ()
+        jobs["openstreetmap"] = lambda: discover_studios(include_candidates=True, public_directory=True), ()
     if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
         jobs["tavily"] = tavily_candidates, (environ, approved_hosts, tavily_audit)
 
@@ -85,10 +85,7 @@ def reviewed_batch(environ, report=None, *, tavily_audit=None):
                 report[name] = len(result)
             else:
                 candidates, report[name] = result
-                if name == "wikidata":
-                    batch.extend(candidates[:MAX_CANDIDATES - len(batch)])
-                else:
-                    automatic[name] = candidates
+                automatic[name] = candidates
     return batch, Collector(approved_hosts), automatic
 
 
@@ -378,6 +375,13 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
             if lead and lead["verification_status"] != "confirmed":
                 state.put(key, {**lead, "verification_status": "confirmed",
                                 "verification_evidence": enrich_contacts(candidate)})
+    for source in ("wikidata", "openstreetmap"):
+        for record in automatic.pop(source, []):
+            if not keep_going():
+                break
+            if record.get("_open_data") and accept(record):
+                report[source]["verified"] = report[source].get("verified", 0) + 1
+    flush()
     if not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         if state:
             try:
