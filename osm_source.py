@@ -38,7 +38,7 @@ def request_overpass(query, endpoint):
                 raise SourceError(f"osm_http_{error.code}") from error
 
 
-def discover_studios(*, include_candidates=False):
+def discover_studios(*, include_candidates=False, public_directory=False):
     day = datetime.now(timezone.utc).date().toordinal()
     region = REGIONS[day % len(REGIONS)]
     endpoint = ASIA_ENDPOINT if region[1] >= 60 else ENDPOINT
@@ -61,7 +61,29 @@ def discover_studios(*, include_candidates=False):
         if not include_candidates:
             return metrics
         candidates = []
-        for studio in studios:
+        for item, studio in zip(data["elements"], studios):
+            if public_directory:
+                name, kind, object_id = studio.get("name"), item.get("type"), item.get("id")
+                if (isinstance(name, str) and name.strip() and kind in {"node", "way", "relation"}
+                        and type(object_id) is int and object_id > 0
+                        and any(studio.get(tag) == "interior_design" for tag in ("office", "craft"))):
+                    url = f"https://www.openstreetmap.org/{kind}/{object_id}"
+                    record = {
+                        "name": name.strip(), "company": name.strip(), "source_url": url,
+                        "source_note": url + " | " + metrics["attribution"],
+                        "specialization": "Дизайн интерьеров", "_studio": True, "_open_data": True,
+                        "_source_id": f"osm:{kind}/{object_id}",
+                    }
+                    website = studio.get("website") or studio.get("contact:website")
+                    if isinstance(website, str):
+                        try:
+                            parts = urlsplit(website)
+                            if parts.scheme in {"http", "https"} and parts.hostname and not parts.username:
+                                record["website"] = website
+                        except ValueError:
+                            pass
+                    candidates.append(record)
+                continue
             url = studio.get("website") or studio.get("contact:website")
             if not isinstance(url, str):
                 continue

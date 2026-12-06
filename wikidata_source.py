@@ -16,8 +16,8 @@ USER_AGENT = (
 QUERY = """
 SELECT DISTINCT ?person ?name ?handle ?website WHERE {
   ?person wdt:P31 wd:Q5;
-          wdt:P106 wd:Q2133309;
-          wdt:P2003 ?handle.
+          wdt:P106 wd:Q2133309.
+  OPTIONAL { ?person wdt:P2003 ?handle. }
   OPTIONAL { ?person wdt:P856 ?website. }
   { ?person wdt:P27 wd:Q159. }
   UNION
@@ -34,12 +34,12 @@ LIMIT 200
 """
 
 
-def discover(allowed_hosts):
+def discover(allowed_hosts, *, public_directory=False):
     url = ENDPOINT + "?" + urlencode({"query": QUERY, "format": "json"})
     try:
         payload = read_url(url, {"User-Agent": USER_AGENT, "Accept": "application/sparql-results+json"})
         bindings = json.loads(payload)["results"]["bindings"]
-        return prepare(bindings, allowed_hosts)
+        return prepare_public(bindings) if public_directory else prepare(bindings, allowed_hosts)
     except urllib.error.HTTPError as error:
         raise SourceError(f"wikidata_http_{error.code}") from error
     except (OSError, http.client.HTTPException) as error:
@@ -54,7 +54,7 @@ def prepare(bindings, allowed_hosts):
     seen = set()
     for row in bindings:
         name = row["name"]["value"].strip()
-        handle = row["handle"]["value"].strip()
+        handle = row.get("handle", {}).get("value", "").strip()
         profile = normalize_profile("https://www.instagram.com/" + handle)
         if not name or not re.fullmatch(r"[a-zA-Z0-9._]{1,30}", handle) or not profile:
             counts["invalid"] += 1
@@ -76,6 +76,31 @@ def prepare(bindings, allowed_hosts):
                            "source_url": website, "instagram_url": profile})
     counts["candidates"] = len(candidates)
     return candidates, counts
+
+
+def prepare_public(bindings):
+    """Use the person's public occupation statement, without asserting a social handle."""
+    candidates = {}
+    for row in bindings:
+        name = row.get("name", {}).get("value", "").strip()
+        entity = row.get("person", {}).get("value", "")
+        match = re.fullmatch(r"https?://www\.wikidata\.org/entity/(Q[1-9][0-9]*)", entity)
+        if not name or not match:
+            continue
+        item = match[1]
+        record = candidates.setdefault(item, {
+            "name": name, "source_url": f"https://www.wikidata.org/wiki/{item}",
+            "specialization": "Дизайн интерьеров", "_open_data": True, "_source_id": f"wikidata:{item}",
+        })
+        website = row.get("website", {}).get("value", "")
+        try:
+            parts = urlsplit(website)
+            if parts.scheme in {"http", "https"} and parts.hostname and not parts.username:
+                record.setdefault("website", website)
+        except ValueError:
+            pass
+    return list(candidates.values()), {"bindings": len(bindings), "candidates": len(candidates),
+                                       "attribution": "Wikidata (CC0)"}
 
 
 if __name__ == "__main__":

@@ -55,10 +55,11 @@ class Identities:
     def match(self, record):
         if record.get("instagram_url") in self.profiles:
             return "duplicate_instagram"
+        if record.get("_source_id") in self.source_ids:
+            return "duplicate_name"
         name, company = name_key(record["name"]), key(record.get("company"))
         if record.get("_studio") and (
             key(record["name"]) in self.studios or website_key(record.get("website")) in self.websites
-            or record.get("_source_id") in self.source_ids
         ):
             return "duplicate_name"
         matches = self.names.get(name, set())
