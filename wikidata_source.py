@@ -7,6 +7,7 @@ from urllib.parse import urlencode, urlsplit
 
 from collector import SourceError, read_url
 from main import normalize_profile
+from search_geography import MILLION_CITIES
 
 ENDPOINT = "https://query.wikidata.org/sparql"
 USER_AGENT = (
@@ -101,6 +102,56 @@ def prepare_public(bindings):
             pass
     return list(candidates.values()), {"bindings": len(bindings), "candidates": len(candidates),
                                        "attribution": "Wikidata (CC0)"}
+
+
+REGIONAL_PAGE = 100
+
+
+def discover_page(phase, after):
+    """Page by item URI through metro work locations, then the national result."""
+    if phase not in (0, 1) or after and not re.fullmatch(r"https?://www\.wikidata\.org/entity/Q[1-9]\d*", after):
+        raise SourceError("wikidata_invalid_cursor")
+    if phase == 0:
+        labels = " ".join(json.dumps(name, ensure_ascii=False) + "@ru" for name, _, _ in MILLION_CITIES)
+        geography = f"""
+            VALUES ?cityLabel {{ {labels} }}
+            ?city rdfs:label ?cityLabel; wdt:P17 wd:Q159.
+            ?person wdt:P937 ?city.
+        """
+    else:
+        geography = """
+            { ?person wdt:P27 wd:Q159. }
+            UNION { ?person wdt:P937/wdt:P17 wd:Q159. }
+            UNION { ?person wdt:P937 wd:Q159. }
+        """
+    query = f"""
+        SELECT ?person (SAMPLE(?label) AS ?name) (SAMPLE(?site) AS ?website) WHERE {{
+            ?person wdt:P31 wd:Q5; wdt:P106 wd:Q2133309.
+            {geography}
+            FILTER(STR(?person) > {json.dumps(after)})
+            OPTIONAL {{ ?person wdt:P856 ?site. }}
+            ?person rdfs:label ?label.
+            FILTER(LANG(?label) = "ru" || LANG(?label) = "en")
+        }}
+        GROUP BY ?person ORDER BY STR(?person) LIMIT {REGIONAL_PAGE}
+    """
+    url = ENDPOINT + "?" + urlencode({"query": query, "format": "json"})
+    try:
+        payload = read_url(url, {"User-Agent": USER_AGENT, "Accept": "application/sparql-results+json"})
+        bindings = json.loads(payload)["results"]["bindings"]
+        records, metrics = prepare_public(bindings)
+        if len(bindings) < REGIONAL_PAGE:
+            return records, metrics, [phase + 1, ""]
+        last = bindings[-1]["person"]["value"]
+        if not re.fullmatch(r"https?://www\.wikidata\.org/entity/Q[1-9]\d*", last) or last <= after:
+            raise SourceError("wikidata_invalid_page")
+        return records, metrics, [phase, last]
+    except urllib.error.HTTPError as error:
+        raise SourceError(f"wikidata_http_{error.code}") from error
+    except (OSError, http.client.HTTPException) as error:
+        raise SourceError("wikidata_network_error") from error
+    except (ValueError, KeyError, TypeError, LookupError) as error:
+        raise SourceError("wikidata_invalid_response") from error
 
 
 if __name__ == "__main__":

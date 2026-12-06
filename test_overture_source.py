@@ -30,6 +30,7 @@ class OvertureTests(unittest.TestCase):
             "socials": ["https://instagram.com/designer"], "verification_status": "pending",
         }}
         state.put.side_effect = state.entries.__setitem__
+        state.put_many.side_effect = lambda entries: (state.entries.update(entries), state.flush())
         report = {}
         record = {"instagram_url": "https://www.instagram.com/designer/"}
         verify = Mock(return_value=record)
@@ -50,6 +51,7 @@ class OvertureTests(unittest.TestCase):
         persisted = {}
         state.entries = {}
         state.put.side_effect = state.entries.__setitem__
+        state.put_many.side_effect = lambda entries: (state.entries.update(entries), state.flush())
         snapshots = []
         state.flush.side_effect = lambda: snapshots.append(dict(state.entries))
         rows = [

@@ -26,6 +26,11 @@ class Checkpoint:
         if len(self.dirty) >= 10:
             self.flush()
 
+    def put_many(self, entries):
+        self.entries.update(entries)
+        self.dirty.update(entries)
+        self.flush()
+
     def flush(self):
         if not self.write or not self.dirty:
             return

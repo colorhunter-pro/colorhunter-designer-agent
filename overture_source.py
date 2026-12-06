@@ -1,7 +1,9 @@
 """Read bounded pages of business websites from public Overture Places."""
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
+from functools import lru_cache
 import hashlib
+import http.client
 import json
 import re
 import subprocess
@@ -9,7 +11,7 @@ import sys
 from urllib.parse import urlsplit
 
 from collector import SourceError, read_url
-from osm_source import REGIONS
+from search_geography import BOUNDARY, LEGACY, REGIONS
 from main import normalize_profile
 
 RELEASE = "2026-11-18.0"
@@ -19,37 +21,40 @@ CANDIDATE_PREFIX = "overture-candidate-v1:"
 ATTRIBUTION = "Overture Maps Foundation, Places (CDLA-Permissive-2.0 / Apache-2.0): https://docs.overturemaps.org/guides/places/"
 
 
-def assets(release, bounds):
+@lru_cache(maxsize=2)
+def asset_index(release):
     base = f"https://stac.overturemaps.org/{release}/places/place/"
     headers = {"User-Agent": "ColorHunterDirectoryProbe"}
     collection = json.loads(read_url(base + "collection.json", headers))
     items = [link["href"] for link in collection["links"] if link["rel"] == "item"]
     if not items or not all(url.startswith(base) for url in items):
         raise ValueError("invalid STAC collection")
-    south, west, north, east = bounds
     prefix = f"https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release/{release}/theme=places/type=place/"
 
-    def match(url):
+    def read_item(url):
         item = json.loads(read_url(url, headers))
-        xmin, ymin, xmax, ymax = item["bbox"]
-        if xmin <= east and xmax >= west and ymin <= north and ymax >= south:
-            href = item["assets"]["aws"]["href"]
-            if not href.startswith(prefix) or not href.endswith(".parquet"):
-                raise ValueError("invalid STAC asset")
-            return href
-        return None
+        href = item["assets"]["aws"]["href"]
+        if not href.startswith(prefix) or not href.endswith(".parquet"):
+            raise ValueError("invalid STAC asset")
+        return item["bbox"], href
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return list(filter(None, pool.map(match, items)))
+        return tuple(pool.map(read_item, items))
 
 
-def query(release, region, last_id):
+def assets(release, bounds):
+    south, west, north, east = bounds
+    return [href for (xmin, ymin, xmax, ymax), href in asset_index(release)
+            if xmin <= east and xmax >= west and ymin <= north and ymax >= south]
+
+
+def query(release, region, last_id, paths=None):
     import duckdb
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
         raise ValueError("invalid release")
     south, west, north, east = REGIONS[region]
-    paths = assets(release, REGIONS[region])
+    paths = assets(release, REGIONS[region]) if paths is None else paths
     if not paths:
         return []
     with duckdb.connect() as db:
@@ -58,26 +63,37 @@ def query(release, region, last_id):
         db.execute("LOAD httpfs")
         db.execute("SET http_timeout = 15")
         db.execute("SET http_retries = 1")
-        return db.execute("""
+        boundary = ""
+        params = [paths, west, east, south, north]
+        if region >= len(LEGACY):
+            db.execute("INSTALL spatial FROM 'https://extensions.duckdb.org'")
+            db.execute("LOAD spatial")
+            boundary = "AND ST_Intersects(ST_GeomFromGeoJSON(?), ST_Point(bbox.xmin, bbox.ymin))"
+            params.append(BOUNDARY.read_text(encoding="utf-8"))
+        return db.execute(f"""
             SELECT id, names.primary, websites, socials
             FROM read_parquet(?, hive_partitioning = true)
             WHERE bbox.xmin >= ? AND bbox.xmax <= ?
               AND bbox.ymin >= ? AND bbox.ymax <= ?
+              {boundary}
               AND (taxonomy.primary = 'interior_design'
                    OR list_contains(taxonomy.alternates, 'interior_design'))
               AND names.primary IS NOT NULL AND id > ?
             ORDER BY id LIMIT ?
-        """, [paths, west, east, south, north, last_id, PAGE_SIZE]).fetchall()
+        """, [*params, last_id, PAGE_SIZE]).fetchall()
 
 
 def fetch_page(release, region, last_id):
-    args = [sys.executable, __file__, release, str(region), last_id]
     try:
+        paths = assets(release, REGIONS[region])
+        if not paths:
+            return []
+        args = [sys.executable, __file__, release, str(region), last_id, json.dumps(paths)]
         process = subprocess.run(
             args, capture_output=True, check=True, timeout=100,
         )
         return json.loads(process.stdout)
-    except (subprocess.SubprocessError, OSError, ValueError):
+    except (subprocess.SubprocessError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         raise SourceError("overture_unavailable") from None
 
 
@@ -113,27 +129,28 @@ def discover_candidates(state, release, report):
         metrics["discovery_status"] = "exhausted"
     else:
         rows = fetch_page(release, region, last_id)
-        metrics["leads"] = len(rows)
+        metrics["leads"] += len(rows)
+        entries = {}
         for place_id, name, websites, socials in rows:
             key = CANDIDATE_PREFIX + place_id
-            if key in state.entries:
+            if key in state.entries or key in entries:
                 metrics["existing_candidates"] += 1
                 continue
-            state.put(key, {
+            entries[key] = {
                 "place_id": place_id, "release": release, "name": name,
                 "websites": public_links(websites), "socials": public_links(socials),
                 "verification_status": "pending",
-            })
+            }
             metrics["new_candidates"] += 1
         # Persist every candidate before moving the cursor. A replay skips stored IDs.
-        state.flush()
+        state.put_many(entries)
         next_cursor = [region + 1, ""] if len(rows) < PAGE_SIZE else [region, rows[-1][0]]
         state.put(cursor_key, next_cursor)
         state.flush()
         metrics["cursor_advanced"] = state.write
 
 
-def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit, public_places=False):
+def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit, public_places=False, discover=True):
     release = environ.get("INSTAGRAM_OVERTURE_RELEASE") or RELEASE
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
         raise SourceError("overture_invalid_release")
@@ -143,7 +160,7 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
         "queue_checks": 0, "verified": 0, "rejected": Counter(),
     }
     try:
-        if keep_going():
+        if discover and keep_going():
             discover_candidates(state, release, report)
     except SourceError as error:
         # A failed download does not prevent processing the persisted queue.
@@ -218,4 +235,5 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
 
 
 if __name__ == "__main__":
-    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3])))
+    paths = json.loads(sys.argv[4]) if len(sys.argv) > 4 else None
+    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3], paths)))

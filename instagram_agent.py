@@ -16,6 +16,7 @@ from overture_source import CANDIDATE_PREFIX, collect as collect_overture
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
 from professional_directory import public_url, reviewed_location_only
+from regional_collection import collect_regions
 from tavily_source import discover_portfolios
 from wikidata_source import discover
 from osm_source import discover_studios
@@ -50,7 +51,7 @@ def load_reviewed_queue(environ):
     return batch
 
 
-def reviewed_batch(environ, report=None, *, tavily_audit=None):
+def reviewed_batch(environ, report=None, *, tavily_audit=None, regional=False):
     if report is None:
         report = {"source_errors": Counter()}
     hosts = set(environ.get("INSTAGRAM_ALLOWED_HOSTS", "").lower().split())
@@ -60,9 +61,9 @@ def reviewed_batch(environ, report=None, *, tavily_audit=None):
     }
     report["source_policy"] = {"approved_hosts": len(approved_hosts), "ignored_entries": len(hosts - approved_hosts)}
     jobs = {"reviewed_queue": (load_reviewed_queue, (environ,))}
-    if environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true":
+    if not regional and environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true":
         jobs["wikidata"] = lambda: discover(approved_hosts, public_directory=True), ()
-    if environ.get("INSTAGRAM_ENABLE_OSM") == "true":
+    if not regional and environ.get("INSTAGRAM_ENABLE_OSM") == "true":
         jobs["openstreetmap"] = lambda: discover_studios(include_candidates=True, public_directory=True), ()
     if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
         jobs["tavily"] = tavily_candidates, (environ, approved_hosts, tavily_audit)
@@ -295,7 +296,9 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
         collector, automatic, state = Collector(set()), {}, None
     else:
         state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
-        batch, collector, automatic = reviewed_batch(environ, report, tavily_audit=tavily_audit)
+        batch, collector, automatic = reviewed_batch(
+            environ, report, tavily_audit=tavily_audit, regional=state is not None
+        )
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
 
     evidence_cache = EvidenceCache(state, queue_review=write)
@@ -339,8 +342,12 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
             if len(pending) >= WRITE_BATCH_SIZE or time.monotonic() - last_flush >= 20:
                 flush()
 
+    def remaining():
+        used = report["inserted"] + len(pending) if write else report["verified"]
+        return limit - used
+
     def keep_going():
-        return report["verified"] < limit and not report["goal_reached"] and time.monotonic() < deadline
+        return remaining() > 0 and not report["goal_reached"] and time.monotonic() < deadline
 
     def accept(record):
         match = existing.match(record)
@@ -364,7 +371,7 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
     for start in range(0, len(batch), CANDIDATE_BATCH_SIZE):
         if not keep_going():
             break
-        select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, limit - report["verified"], report,
+        select(batch[start:start+CANDIDATE_BATCH_SIZE], collector, existing, remaining(), report,
                deadline=deadline, on_verified=on_verified, verify=verify,
                on_manual_review=record_manual_review if state else None)
         flush()
@@ -382,15 +389,18 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
             if record.get("_open_data") and accept(record):
                 report[source]["verified"] = report[source].get("verified", 0) + 1
     flush()
-    if not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
-        if state:
-            try:
-                collect_overture(environ, state, collector.allowed_hosts, verify, accept, report,
-                                 keep_going=keep_going, commit=flush, public_places=True)
-            except SourceError as error:
-                report["source_errors"][str(error)] += 1
-        else:
-            report["overture"] = {"discovery_status": "missing_checkpoint"}
+    if not queue_only and state:
+        try:
+            collect_regions(environ, state, report, keep_going=keep_going, accept=accept, commit=flush)
+            if keep_going() and collector.allowed_hosts and "overture" in report:
+                evidence_report = {}
+                collect_overture(environ, state, collector.allowed_hosts, verify, accept, evidence_report,
+                                 keep_going=keep_going, commit=flush, discover=False)
+                report["overture"]["website_verification"] = evidence_report["overture"]
+        except SourceError as error:
+            report["source_errors"][str(error)] += 1
+    elif not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
+        report["overture"] = {"discovery_status": "missing_checkpoint"}
 
     for source, candidates in automatic.items():
         metrics = report[source]
