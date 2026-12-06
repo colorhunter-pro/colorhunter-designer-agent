@@ -129,12 +129,11 @@ def discover_candidates(state, release, report):
         for place_id, name, websites, socials, *extra in rows:
             key = CANDIDATE_PREFIX + place_id
             previous = state.entries.get(key)
-            if key in entries or (previous is not None and (previous.get("addresses") or not extra or not extra[0])):
+            if previous is not None and not previous.get("addresses") and extra and extra[0]:
+                key = CANDIDATE_PREFIX + "geo:" + place_id
+            if key in state.entries or key in entries:
                 metrics["existing_candidates"] += 1
                 continue
-            if previous is not None:
-                # The older lead had no address. Recheck it through the public queue.
-                state.put("regional-queue-v1:overture", 0)
             entries[key] = {
                 "place_id": place_id, "release": release, "name": name,
                 "websites": public_links(websites), "socials": public_links(socials),
@@ -165,7 +164,11 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
         # A failed download does not prevent processing the persisted queue.
         metrics["discovery_status"] = str(error)
 
-    candidates = {key: value for key, value in state.entries.items() if key.startswith(CANDIDATE_PREFIX)}
+    candidates = {
+        key: value for key, value in state.entries.items()
+        if key.startswith(CANDIDATE_PREFIX)
+        and (not key.startswith(CANDIDATE_PREFIX + "geo:") or public_places)
+    }
     metrics["candidates_total"] = len(candidates)
     if public_places:
         from professional_directory import overture_record
