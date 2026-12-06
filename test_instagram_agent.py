@@ -65,6 +65,17 @@ class SourceTests(unittest.TestCase):
                 self.collector.verify({**CANDIDATE, "source_url": "https://unapproved.example/"})
             fetch.assert_not_called()
 
+    def test_professional_record_without_instagram(self):
+        candidate = {key: value for key, value in CANDIDATE.items() if key != "instagram_url"}
+        page = "<h1>Example Designer</h1><p>Interior designer</p>"
+        with patch.object(self.collector, "fetch", side_effect=["User-agent: *", page]):
+            self.assertNotIn("instagram_url", self.collector.verify(candidate))
+
+    def test_uncorroborated_optional_profile_is_not_copied(self):
+        page = "<h1>Example Designer</h1><p>Interior designer</p>"
+        with patch.object(self.collector, "fetch", side_effect=["User-agent: *", page]):
+            self.assertNotIn("instagram_url", self.collector.verify(CANDIDATE, optional_profile=True))
+
     def test_robots_wildcard_blocks_page(self):
         with patch.object(self.collector, "fetch", return_value="User-agent: *\nDisallow: /ab*$") as fetch:
             with self.assertRaisesRegex(SourceError, "robots_denied"):
@@ -108,7 +119,7 @@ class SheetsTests(unittest.TestCase):
             response([self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]]),
             response([["@EXAMPLE_DESIGNER"], [PROFILE]],
                      [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']]),
-            response([], []),
+            response([], [], []),
         ]) as request:
             target, all_profiles = self.sheets.snapshot()
         self.assertEqual(target, {PROFILE})
@@ -204,7 +215,7 @@ class SheetsTests(unittest.TestCase):
 class RunTests(unittest.TestCase):
     def execute(self, snapshots, batch, *, write=False, append_error=None):
         collector = Mock(allowed_hosts={"studio.example"}, requests={})
-        collector.verify.side_effect = lambda candidate: {**RECORD, **candidate}
+        collector.verify.side_effect = lambda candidate, **options: {**RECORD, **candidate}
         sheets = Mock()
         sheets.snapshot.side_effect = [(target, Identities(existing)) for target, existing in snapshots]
         sheets.append_and_verify.side_effect = append_error or (lambda rows: len(rows))

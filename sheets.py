@@ -17,6 +17,8 @@ DEFAULT_HEADERS = {
     "phone": "Телефон",
     "instagram_handle": "Instagram",
     "other_links": "Другие соцсети",
+    "website": "Сайт",
+    "specialization": "Специализация",
     "instagram_url": "Ссылка на профиль Instagram",
     "followers": "Количество подписчиков Instagram",
     "verified_at": "Дата проверки",
@@ -25,8 +27,8 @@ DEFAULT_HEADERS = {
 DEFAULT_OTHER_INSTAGRAM_HEADER = "Instagram"
 OTHER_NAME = "Имя и фамилия дизайнера"
 OTHER_COMPANY = "Название компании или студии"
-REQUIRED_FIELDS = {"name", "instagram_url", "source_url", "verified_at"}
-OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links", "instagram_handle"}
+REQUIRED_FIELDS = {"name", "source_url"}
+OPTIONAL_FIELDS = {"company", "followers", "email", "phone", "other_links", "instagram_handle", "instagram_url", "website", "specialization", "verified_at"}
 
 
 class SheetsError(Exception):
@@ -143,9 +145,11 @@ class Sheets:
         if other_header.count(self.other_header) != 1:
             raise SheetsError("other_headers_mismatch")
 
-        target_columns = [self.target_header.index(self.headers["instagram_url"])]
-        if "instagram_handle" in self.headers:
-            target_columns.append(self.target_header.index(self.headers["instagram_handle"]))
+        target_columns = [
+            self.target_header.index(self.headers[field])
+            for field in ("instagram_url", "instagram_handle")
+            if field in self.headers
+        ]
         profile_columns = [(TARGET, idx) for idx in target_columns]
         profile_columns.append((OTHER_TAB, other_header.index(self.other_header)))
         profiles = self.batch_values([
@@ -157,14 +161,37 @@ class Sheets:
         target_identity = self.identity_columns(self.target_header, self.headers["name"],
                                                 self.headers.get("company", DEFAULT_HEADERS["company"]))
         other_identity = self.identity_columns(other_header, OTHER_NAME, OTHER_COMPANY)
-        rows_by_tab = self.batch_values([(TARGET, target_identity[0]), (OTHER_TAB, other_identity[0])])
-        for rows, (_, name_offset, company_offset) in zip(rows_by_tab, (target_identity, other_identity)):
-            for row in rows:
-                index.add(row[name_offset] if name_offset < len(row) else "",
-                          row[company_offset] if company_offset < len(row) else "")
+        extra = {}
+        for title, headers, field, heading in (
+            (TARGET, self.target_header, "website", self.headers.get("website", DEFAULT_HEADERS["website"])),
+            (OTHER_TAB, other_header, "website", "Сайт компании"),
+            (TARGET, self.target_header, "source", self.headers["source_url"]),
+        ):
+            if heading in headers:
+                letter = column(headers.index(heading) + 1)
+                extra[(title, field)] = (title, f"{letter}2:{letter}")
+        ranges = [(TARGET, target_identity[0]), (OTHER_TAB, other_identity[0])]
+        blocks = self.batch_values(ranges + list(extra.values()))
+        columns = dict(zip(extra, blocks[2:]))
+        index.target_count = 0
+        for title, rows, (_, name_offset, company_offset) in zip(
+            (TARGET, OTHER_TAB), blocks[:2], (target_identity, other_identity)
+        ):
+            sites = columns.get((title, "website"), [])
+            sources = columns.get((title, "source"), [])
+            for offset, row in enumerate(rows):
+                name = row[name_offset] if name_offset < len(row) else ""
+                company = row[company_offset] if company_offset < len(row) else ""
+                site = sites[offset][0] if offset < len(sites) and sites[offset] else None
+                source = sources[offset][0] if offset < len(sources) and sources[offset] else ""
+                gers = re.search(r"GERS: ([\da-f-]{36})", source) if isinstance(source, str) else None
+                index.add(name, company, website=site, source_id=gers[1] if gers else None)
+                if title == TARGET and (name or company):
+                    index.target_count += 1
+        index.target_count = max(index.target_count, len(target_profiles))
         return target_profiles, index
 
-    def append_and_verify(self, records):
+    def record_rows(self, records):
         fields = {header: field for field, header in self.headers.items()}
         follower_header = self.headers.get("followers", DEFAULT_HEADERS["followers"])
         if follower_header in self.target_header:
@@ -175,12 +202,19 @@ class Sheets:
             raise SheetsError("followers_column_missing")
         rows = []
         for record in records:
-            handle = "@" + record["instagram_url"].rstrip("/").rsplit("/", 1)[-1]
-            values = {**record, "instagram_handle": handle}
+            values = dict(record)
+            if profile := record.get("instagram_url"):
+                values["instagram_handle"] = "@" + profile.rstrip("/").rsplit("/", 1)[-1]
+            if record.get("source_note"):
+                values["source_url"] = record["source_note"]
             followers = values.get("followers")
             if type(followers) is not int or followers < 0:
                 values["followers"] = ""
             rows.append([values.get(fields.get(header), "") for header in self.target_header])
+        return rows
+
+    def append_and_verify(self, records):
+        rows = self.record_rows(records)
         last_column = column(len(self.target_header))
         path = "/values/" + quote(tab_range(TARGET, f"A1:{last_column}"), safe="") + ":append"
         result = self.request(

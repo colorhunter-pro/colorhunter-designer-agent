@@ -13,7 +13,7 @@ from osm_source import REGIONS
 from main import normalize_profile
 
 RELEASE = "2026-11-18.0"
-PAGE_SIZE = 12
+PAGE_SIZE = 300
 MAX_QUEUE_ATTEMPTS = 50
 CANDIDATE_PREFIX = "overture-candidate-v1:"
 ATTRIBUTION = "Overture Maps Foundation, Places (CDLA-Permissive-2.0 / Apache-2.0): https://docs.overturemaps.org/guides/places/"
@@ -65,7 +65,7 @@ def query(release, region, last_id):
               AND bbox.ymin >= ? AND bbox.ymax <= ?
               AND (taxonomy.primary = 'interior_design'
                    OR list_contains(taxonomy.alternates, 'interior_design'))
-              AND (len(websites) > 0 OR len(socials) > 0) AND id > ?
+              AND names.primary IS NOT NULL AND id > ?
             ORDER BY id LIMIT ?
         """, [paths, west, east, south, north, last_id, PAGE_SIZE]).fetchall()
 
@@ -133,7 +133,7 @@ def discover_candidates(state, release, report):
         metrics["cursor_advanced"] = state.write
 
 
-def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit):
+def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit, public_places=False):
     release = environ.get("INSTAGRAM_OVERTURE_RELEASE") or RELEASE
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
         raise SourceError("overture_invalid_release")
@@ -151,6 +151,20 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
 
     candidates = {key: value for key, value in state.entries.items() if key.startswith(CANDIDATE_PREFIX)}
     metrics["candidates_total"] = len(candidates)
+    if public_places:
+        from professional_directory import overture_record
+
+        metrics["public_directory_qualified"] = 0
+        for lead in candidates.values():
+            if not keep_going():
+                break
+            if lead.get("verification_status") == "confirmed":
+                continue
+            if record := overture_record(lead):
+                metrics["public_directory_qualified"] += 1
+                if accept(record):
+                    metrics["verified"] += 1
+        commit()
     pending = {}
     for key, lead in candidates.items():
         if lead["verification_status"] == "confirmed":

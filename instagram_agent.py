@@ -15,6 +15,7 @@ from checkpoint import Checkpoint, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
+from professional_directory import public_url, reviewed_location_only
 from tavily_source import discover_portfolios
 from wikidata_source import discover
 from osm_source import discover_studios
@@ -120,13 +121,17 @@ def reviewed_candidate(raw):
         return None
     if raw.get("reviewed") is not True:
         return None
-    source_type = raw.get("source_type")
+    source_type = raw.get("source_type") or "directory"
     if not isinstance(source_type, str) or source_type not in SOURCE_TYPES:
         return None
     name = raw.get("name")
+    company = raw.get("company")
+    studio_only = (not isinstance(name, str) or not name.strip()) and isinstance(company, str) and bool(company.strip())
+    if studio_only:
+        name = company
     url = raw.get("source_url")
     instagram = normalize_profile(raw.get("instagram_url"))
-    if not isinstance(name, str) or not name.strip() or not isinstance(url, str) or not instagram:
+    if not isinstance(name, str) or not name.strip() or not isinstance(url, str):
         return None
     try:
         parts = urlsplit(url)
@@ -135,21 +140,28 @@ def reviewed_candidate(raw):
             return None
     except ValueError:
         return None
-    candidate = {"name": name.strip(), "source_url": url, "instagram_url": instagram}
+    candidate = {"name": name.strip(), "source_url": url}
+    if studio_only:
+        candidate["_studio"] = True
+    if instagram:
+        candidate["instagram_url"] = instagram
     if raw.get("verification") == "manual_external":
-        verified_at = evidence_date(raw)
-        if not verified_at:
+        if raw.get("verified_at") and not evidence_date(raw):
             return None
-        candidate["verified_at"] = verified_at
+        if verified_at := evidence_date(raw):
+            candidate["verified_at"] = verified_at
+        else:
+            candidate["_already_verified"] = True
         contacts = {field: raw[field] for field in ("email", "phone") if isinstance(raw.get(field), str)}
         if contacts:
             candidate["_reviewed_contacts"] = contacts
         followers = raw.get("followers")
         if type(followers) is int and 0 <= followers <= 10**12:
             candidate["followers"] = followers
-    company = raw.get("company")
     if isinstance(company, str) and company.strip():
         candidate["company"] = company.strip()
+    if website := public_url(raw.get("website")):
+        candidate["website"] = website
     return candidate
 
 
@@ -166,11 +178,18 @@ def load_sheet_review_queue(state_id, token):
         raise SheetsError("invalid_manual_review_queue_headers")
     batch = []
     for row in rows[1:]:
-        if not row or row[0] != "Подтверждена":
+        if not row:
             continue
-        if len(row) != len(REVIEW_QUEUE_HEADERS) or not isinstance(row[8], str) or not row[8].strip():
-            raise SheetsError("approved_queue_row_requires_evidence_note")
-        _, name, company, profile, source, verified_at, source_type, _, _ = row
+        if row[0] == "Отклонена":
+            recovered = reviewed_location_only(row)
+            if recovered:
+                batch.append({**recovered, "reviewed": True, "verification": "manual_external",
+                              "source_type": row[6]})
+            continue
+        if row[0] != "Подтверждена":
+            continue
+        padded = row + [""] * (len(REVIEW_QUEUE_HEADERS) - len(row))
+        _, name, company, profile, source, verified_at, source_type, _, _ = padded
         candidate = {
             "reviewed": True, "verification": "manual_external", "name": name,
             "company": company, "instagram_url": profile, "source_url": source,
@@ -203,10 +222,10 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
             report["identity_checks"][match] += 1
             continue
         try:
-            if "verified_at" in candidate:
+            if candidate.get("_already_verified") or "verified_at" in candidate:
                 verified = candidate
             elif urlsplit(candidate["source_url"]).netloc.lower() in collector.allowed_hosts:
-                verified = verify(candidate)
+                verified = verify(candidate, optional_profile=True)
             else:
                 report["unapproved_domain_skipped"] = report.get("unapproved_domain_skipped", 0) + 1
                 continue
@@ -221,7 +240,8 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
         if match == "studio_match":
             report["identity_checks"][match] += 1
         records.append(verified)
-        seen.add(verified["name"], verified.get("company"), verified["instagram_url"])
+        seen.add(verified["name"], verified.get("company"), verified.get("instagram_url"),
+                 website=verified.get("website"))
         if on_verified:
             on_verified(verified)
             if report["goal_reached"]:
@@ -260,9 +280,10 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
         environ.get("OTHER_INSTAGRAM_HEADER") or DEFAULT_OTHER_INSTAGRAM_HEADER,
     )
     target_profiles, existing = sheets.snapshot()
-    report["target_before"] = len(target_profiles)
-    report["goal_reached"] = len(target_profiles) >= GOAL
-    limit = min(row_limit, HOURLY_LIMIT, GOAL - len(target_profiles))
+    target_count = existing.target_count if existing.target_count is not None else len(target_profiles)
+    report["target_before"] = target_count
+    report["goal_reached"] = target_count >= GOAL
+    limit = min(row_limit, HOURLY_LIMIT, GOAL - target_count)
     report["run_target"] = max(0, limit)
     if limit <= 0:
         return
@@ -297,19 +318,20 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
         if state:
             state.flush()
         target_profiles, live_index = sheets.snapshot()
+        target_count = live_index.target_count if live_index.target_count is not None else len(target_profiles)
         fresh = [
             record for record in pending
             if live_index.match(record) not in {"duplicate_instagram", "duplicate_name"}
         ]
         report["duplicate_before_write"] = report.get("duplicate_before_write", 0) + len(pending) - len(fresh)
-        rows = [enrich_contacts(record) for record in fresh[:max(0, GOAL - len(target_profiles))]]
+        rows = [enrich_contacts(record) for record in fresh[:max(0, GOAL - target_count)]]
         if rows:
             # An ambiguous append stops this cycle; the next one re-reads both tabs.
             report["write_status"] = "unconfirmed"
             report["inserted"] += sheets.append_and_verify(rows)
             report["write_status"] = "verified"
-            report["target_after_confirmed"] = len(target_profiles) + len(rows)
-        report["goal_reached"] = len(target_profiles) + len(rows) >= GOAL
+            report["target_after_confirmed"] = target_count + len(rows)
+        report["goal_reached"] = target_count + len(rows) >= GOAL
         pending.clear()
         last_flush = time.monotonic()
 
@@ -331,7 +353,8 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
             return False
         if match == "studio_match":
             report["identity_checks"][match] += 1
-        existing.add(record["name"], record.get("company"), record["instagram_url"])
+        existing.add(record["name"], record.get("company"), record.get("instagram_url"),
+                     website=record.get("website"), source_id=record.get("_source_id"))
         on_verified(record)
         return True
 
@@ -359,7 +382,7 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
         if state:
             try:
                 collect_overture(environ, state, collector.allowed_hosts, verify, accept, report,
-                                 keep_going=keep_going, commit=flush)
+                                 keep_going=keep_going, commit=flush, public_places=True)
             except SourceError as error:
                 report["source_errors"][str(error)] += 1
         else:
