@@ -126,11 +126,13 @@ class Collector:
         self.allowed_hosts = allowed_hosts
         self.rules = {}
         self.last_request = {}
+        self.requests = dict.fromkeys(("robots", "evidence_pages"), 0)
 
     def fetch(self, url, origin, content_type, delay=2):
         if origin in self.last_request:
             time.sleep(max(0, self.last_request[origin] + delay - time.monotonic()))
         self.last_request[origin] = time.monotonic()
+        self.requests["robots" if content_type == "text/plain" else "evidence_pages"] += 1
         try:
             return read_url(url, {"User-Agent": AGENT}, content_type=content_type)
         except urllib.error.HTTPError as error:
@@ -185,20 +187,24 @@ class Collector:
                 continue
             if profile:
                 profiles.add(profile)
+        profile_error = SourceError("instagram_link_missing_or_ambiguous")
+        profile_error.has_profile_links = bool(profiles)
         if overture_person:
             if len(profiles) != 1:
-                raise SourceError("instagram_link_missing_or_ambiguous")
+                raise profile_error
             candidate = {**candidate, "name": structured_person(page.structured, next(iter(profiles)))}
         name = words(candidate["name"])
         page_words = f" {words(' '.join(page.words))} "
         if not name or f" {name} " not in page_words:
-            raise SourceError("name_not_confirmed")
+            error = SourceError("name_not_confirmed")
+            error.has_profile_links = bool(profiles)
+            raise error
         if discover_profile:
             if len(profiles) != 1:
-                raise SourceError("instagram_link_missing_or_ambiguous")
+                raise profile_error
             candidate = {**candidate, "instagram_url": next(iter(profiles))}
         if profiles != {candidate["instagram_url"]}:
-            raise SourceError("instagram_link_missing_or_ambiguous")
+            raise profile_error
         if not overture_person and not re.search(
             r"interior designer|дизайнер(?:а|ом|ы)? интерьер", page_words
         ):

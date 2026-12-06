@@ -80,12 +80,13 @@ jobs:
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
           INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}
           INSTAGRAM_REVIEWED_FEED_TOKEN: ${{ secrets.INSTAGRAM_REVIEWED_FEED_TOKEN }}
+        shell: bash
         run: |
+          args=(--limit "$RUN_LIMIT")
           if [ "$WRITE" = true ]; then
-            python instagram_agent.py --limit "$RUN_LIMIT" --write
-          else
-            python instagram_agent.py --limit "$RUN_LIMIT"
+            args+=(--write)
           fi
+          python instagram_agent.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   tavily-audit:
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.import_review_queue != true && (inputs.tavily_audit == true || inputs.tavily == true) && github.run_attempt == '1'

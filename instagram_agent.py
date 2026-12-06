@@ -11,7 +11,7 @@ import time
 import urllib.error
 from urllib.parse import unquote, urlsplit
 
-from checkpoint import Checkpoint
+from checkpoint import Checkpoint, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
@@ -280,10 +280,12 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT, *, tavily_audit=Non
         batch, collector, automatic = reviewed_batch(environ, report, tavily_audit=tavily_audit)
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
 
+    evidence_cache = EvidenceCache(state, queue_review=write)
+    report["evidence_cache"] = evidence_cache.metrics
+    report["source_http_requests"] = collector.requests
+
     def verify(candidate, **options):
-        if state:
-            return state.verify(collector, candidate, **options)
-        return collector.verify(candidate, **options)
+        return evidence_cache.verify(collector, candidate, **options)
 
     pending = []
     last_flush = time.monotonic()
@@ -408,6 +410,7 @@ def main():
         "write_status": "not_attempted", "source_errors": Counter(), "identity_checks": Counter(),
     }
     started = time.monotonic()
+    cpu_started = time.process_time()
     try:
         run(os.environ, args.write, report, args.limit)
     except (SheetsError, SourceError) as error:
@@ -421,6 +424,8 @@ def main():
     finally:
         elapsed = max(time.monotonic() - started, 0.001)
         report["elapsed_seconds"] = round(elapsed, 2)
+        report["cpu_seconds"] = round(time.process_time() - cpu_started, 3)
+        report["codex_calls"] = 0
         report["verified_per_runtime_hour"] = round(report["verified"] * 3600 / elapsed, 2)
         if "tavily" in report:
             tavily = report["tavily"]
