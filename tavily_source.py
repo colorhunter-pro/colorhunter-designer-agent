@@ -1,21 +1,17 @@
-"""Run a bounded read-only Tavily search and compare leads with Google Sheets."""
+"""Find external evidence pages with one free Tavily search."""
 from datetime import datetime, timezone
 import json
-import os
 import re
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
 from collector import SourceError, opener
-from main import normalize_profile
-from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
 
 CITIES = (
     "Москва", "Санкт-Петербург", "Екатеринбург", "Казань", "Новосибирск",
     "Краснодар", "Ростов-на-Дону", "Самара", "Нижний Новгород", "Владивосток",
 )
-MAX_CREDITS = len(CITIES)
 
 
 def request(token, endpoint, payload=None):
@@ -33,7 +29,7 @@ def request(token, endpoint, payload=None):
         raise SourceError(f"tavily_{endpoint}_failed") from None
 
 
-def require_free_quota(data, credits=MAX_CREDITS):
+def require_free_quota(data):
     account = data["account"]
     if (str(account["current_plan"]).casefold() not in {"researcher", "free"}
             or account["plan_limit"] != 1000
@@ -44,13 +40,18 @@ def require_free_quota(data, credits=MAX_CREDITS):
     key = data.get("key", {})
     if key.get("limit") is not None:
         remaining = min(remaining, key["limit"] - key["usage"])
-    if remaining < credits:
+    if remaining < 1:
         raise SourceError("tavily_insufficient_free_credits")
 
 
 # One basic search per scheduled run is at most 744 credits in a 31-day
 # month. Account and key quotas are checked even when other clients use them.
-PORTFOLIO_TERMS = ('"портфолио"', '"дизайн студия"', '"обо мне"')
+EVIDENCE_QUERIES = (
+    "дизайнер интерьера {city} официальный сайт дизайнера портфолио и ссылка на Instagram",
+    "дизайн интерьера {city} официальный сайт студии команда дизайнеров и ссылка на Instagram",
+    "дизайнер интерьера {city} профессиональный каталог персональная анкета со ссылкой на Instagram",
+)
+INSTAGRAM_DOMAINS = ("instagram.com", "www.instagram.com")
 PORTFOLIO_TITLE = re.compile(
     r"^\s*([А-ЯЁ][а-яё-]+ [А-ЯЁ][а-яё-]+)"
     r"\s*[|—–:,-].*?(?i:дизайнер интерьер|дизайн интерьер)",
@@ -62,6 +63,7 @@ def search_payload(query, domains, max_results):
         "query": query,
         "search_depth": "basic", "auto_parameters": False, "max_results": max_results,
         "include_answer": False, "include_raw_content": False, "include_usage": True,
+        "exclude_domains": list(INSTAGRAM_DOMAINS),
     }
     if domains:
         payload["include_domains"] = domains
@@ -72,9 +74,13 @@ def check_scheduled_quota(environ, report):
     token = environ.get("TAVILY_API_KEY")
     if not token:
         raise SourceError("missing_tavily_secret")
-    require_free_quota(request(token, "usage"), 1)
+    require_free_quota(request(token, "usage"))
     report["free_plan_verified"] = True
     return token
+
+
+def is_instagram_host(host):
+    return host == "instagram.com" or host.endswith(".instagram.com")
 
 
 def portfolio_candidate(row, allowed_hosts, seen):
@@ -87,7 +93,7 @@ def portfolio_candidate(row, allowed_hosts, seen):
         return "invalid_url", None
     if (parts.scheme != "https" or not parts.hostname or parts.netloc.lower() != parts.hostname.lower()):
         return "invalid_url", None
-    if parts.hostname.lower() in {"instagram.com", "www.instagram.com"}:
+    if is_instagram_host(parts.hostname.lower()):
         return "instagram_is_not_evidence", None
     if parts.query or parts.fragment:
         return "noncanonical_url", None
@@ -109,14 +115,12 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None, audit_rows=
     token = check_scheduled_quota(environ, report)
     hour = int((now or datetime.now(timezone.utc)).timestamp()) // 3600
     city = CITIES[hour % len(CITIES)]
-    term = PORTFOLIO_TERMS[(hour // len(CITIES)) % len(PORTFOLIO_TERMS)]
-    hosts = sorted(allowed_hosts)
-    offset = (hour // len(CITIES) // len(PORTFOLIO_TERMS)) % max(1, len(hosts))
+    query = EVIDENCE_QUERIES[(hour // len(CITIES)) % len(EVIDENCE_QUERIES)].format(city=city)
+    hosts = sorted(host for host in allowed_hosts if not is_instagram_host(host))
+    offset = (hour // len(CITIES) // len(EVIDENCE_QUERIES)) % max(1, len(hosts))
     domains = (hosts[offset:] + hosts[:offset])[:20]
     report["attempted"] = 1
-    result = request(token, "search", search_payload(
-        f'"дизайнер интерьера" {city} {term} Instagram', domains, 20,
-    ))
+    result = request(token, "search", search_payload(query, domains, 20))
     report["completed"] = 1
     credits = result.get("usage", {}).get("credits")
     if type(credits) is int:
@@ -153,108 +157,3 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None, audit_rows=
     report["unapproved_domain_skipped"] = statuses.count("unapproved_domain")
     report["evidence_candidates"] = len(candidates)
     return candidates
-
-
-def profile_result(result):
-    url = result.get("url")
-    profile = normalize_profile(url)
-    if not profile:
-        return None
-    handle = urlsplit(profile).path.strip("/")
-    title = str(result.get("title", ""))
-    match = re.match(r"^\s*([А-ЯЁа-яё -]{3,70})\s*\(@" + re.escape(handle) + r"\)", title, re.I)
-    name = match[1].strip() if match and len(match[1].split()) >= 2 else ""
-    return {"instagram_url": profile, "name": name}
-
-
-def compare(candidates, identities, target_profiles, report):
-    report["unique_profiles"] = len(candidates)
-    report["with_name_from_title"] = sum(bool(record["name"]) for record in candidates.values())
-    report["duplicates_target_instagram"] = 0
-    report["duplicates_other_only_instagram"] = 0
-    report["duplicates_name"] = 0
-    report["unmatched_leads"] = 0
-    for profile, record in candidates.items():
-        match = identities.match(record)
-        if profile in target_profiles:
-            report["duplicates_target_instagram"] += 1
-        elif match == "duplicate_instagram":
-            report["duplicates_other_only_instagram"] += 1
-        elif match == "duplicate_name":
-            report["duplicates_name"] += 1
-        else:
-            report["unmatched_leads"] += 1
-
-
-def pilot(environ, report):
-    sheets = Sheets(
-        environ.get("SPREADSHEET_ID", ""),
-        environ.get("SHEETS_ACCESS_TOKEN", ""),
-        json.loads(environ["INSTAGRAM_HEADERS"]) if environ.get("INSTAGRAM_HEADERS") else DEFAULT_HEADERS,
-        environ.get("OTHER_INSTAGRAM_HEADER") or DEFAULT_OTHER_INSTAGRAM_HEADER,
-    )
-    target_profiles, identities = sheets.snapshot()
-    report["checked_both_tabs"] = True
-    if len(target_profiles) >= 50_000:
-        report["goal_reached"] = True
-        return
-    candidates = discover(environ, report)
-    compare(candidates, identities, target_profiles, report)
-
-
-def discover(environ, report):
-    token = environ.get("TAVILY_API_KEY")
-    if not token:
-        raise SourceError("missing_tavily_secret")
-    require_free_quota(request(token, "usage"), 1)
-    report["free_plan_verified"] = True
-    candidates = {}
-    for city in CITIES:
-        report["attempted"] += 1
-        try:
-            if report["attempted"] > 1:
-                require_free_quota(request(token, "usage"), 1)
-            result = request(token, "search", search_payload(
-                f"дизайнер интерьера {city} Россия портфолио Instagram", ["instagram.com"], 10,
-            ))
-        except SourceError as error:
-            report["error"] = str(error)
-            break
-        report["completed"] += 1
-        credits = result.get("usage", {}).get("credits")
-        if type(credits) is int:
-            report["reported_credits"] += credits
-            report["usage_responses"] += 1
-        if type(credits) is not int or credits != 1:
-            report["error"] = "tavily_credit_usage_unconfirmed"
-            break
-        rows = result["results"]
-        report["results"] += len(rows)
-        for row in rows:
-            record = profile_result(row)
-            if record:
-                profile = record["instagram_url"]
-                if profile not in candidates or record["name"]:
-                    candidates[profile] = record
-    return candidates
-
-
-def main():
-    report = {
-        "attempted": 0, "completed": 0, "reported_credits": 0, "usage_responses": 0,
-        "results": 0, "inserted": 0, "verified_profiles": 0, "checked_both_tabs": False,
-    }
-    try:
-        pilot(os.environ, report)
-    except (SheetsError, SourceError) as error:
-        report["error"] = str(error)
-    except urllib.error.HTTPError as error:
-        report["error"] = f"sheets_http_{error.code}"
-    except (OSError, KeyError, TypeError, ValueError):
-        report["error"] = "invalid_configuration_or_response"
-    print(json.dumps(report, sort_keys=True))
-    return int("error" in report)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
