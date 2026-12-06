@@ -58,11 +58,22 @@ class TavilyTests(unittest.TestCase):
             {"url": "https://studio.example/anna", "title": title},
             {"url": "https://instagram.com/anna", "title": title},
             {"url": "https://studio.example@unapproved.example/anna", "title": title},
+            {"url": "https://studio.example/about", "title": "About the studio"},
+            {"url": "https://studio.example/about?ref=search", "title": title},
+            {"url": "https://unapproved.example/anna", "title": title},
+            None,
         ]}
         report = {}
         with patch("tavily_source.request", side_effect=[{"account": account}, result]) as request:
             candidates = discover_portfolios({"TAVILY_API_KEY": "test-key"}, {"studio.example"}, report)
-        self.assertEqual(candidates, [{"name": "Анна Пример", "source_url": "https://studio.example/anna"}])
+        self.assertEqual(candidates, [
+            {"name": "Анна Пример", "source_url": "https://studio.example/anna"},
+            {"source_url": "https://studio.example/about"},
+        ])
+        self.assertEqual(report["result_statuses"], [
+            "queued_named", "duplicate_url", "instagram_is_not_evidence", "invalid_url",
+            "queued_structured_person", "noncanonical_url", "unapproved_domain", "invalid_url",
+        ])
         self.assertEqual(report["reported_credits"], 1)
         self.assertEqual(request.call_count, 2)
         payload = request.call_args.args[2]
@@ -76,7 +87,9 @@ class TavilyTests(unittest.TestCase):
         result = {"usage": {"credits": 1}, "results": [
             {"url": "https://studio.example/anna", "title": "Анна Пример — дизайнер интерьера"},
         ]}
+        report = {}
         with patch("tavily_source.request", side_effect=[{"account": account}, result]) as request:
-            candidates = discover_portfolios({"TAVILY_API_KEY": "test-key"}, set(), {})
-        self.assertEqual(candidates, [{"name": "Анна Пример", "source_url": "https://studio.example/anna"}])
+            candidates = discover_portfolios({"TAVILY_API_KEY": "test-key"}, set(), report)
+        self.assertEqual(candidates, [])
+        self.assertEqual(report["result_statuses"], ["unapproved_domain"])
         self.assertNotIn("include_domains", request.call_args.args[2])

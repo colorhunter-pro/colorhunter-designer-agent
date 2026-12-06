@@ -327,19 +327,29 @@ def run(environ, write, report, row_limit=DEFAULT_RUN_LIMIT):
 
     for source, candidates in automatic.items():
         metrics = report[source]
+        statuses = metrics.get("result_statuses", [])
+        positions = iter(index for index, status in enumerate(statuses) if status.startswith("queued_"))
         for candidate in candidates:
             if not keep_going():
                 break
+            position = next(positions, None)
             if urlsplit(candidate["source_url"]).netloc.lower() not in collector.allowed_hosts:
                 metrics["unapproved_domain_skipped"] = metrics.get("unapproved_domain_skipped", 0) + 1
+                if position is not None:
+                    statuses[position] = "unapproved_domain"
                 continue
             try:
-                verified = verify(candidate, discover_profile=True, overture_person=(source == "openstreetmap"))
+                verified = verify(candidate, discover_profile=True, overture_person=("name" not in candidate))
             except SourceError as error:
                 rejected = metrics.setdefault("rejected", Counter())
                 rejected[str(error)] += 1
+                if position is not None:
+                    statuses[position] = str(error)
                 continue
-            if accept(verified):
+            accepted = accept(verified)
+            if position is not None:
+                statuses[position] = "verified" if accepted else "duplicate_identity"
+            if accepted:
                 metrics["verified"] = metrics.get("verified", 0) + 1
     flush()
     report["source_budget_exhausted"] = time.monotonic() >= deadline
