@@ -6,7 +6,7 @@ import time
 
 from collector import SourceError
 from osm_source import discover_studios
-from overture_source import ATTRIBUTION, CANDIDATE_PREFIX, RELEASE, discover_candidates
+from overture_source import ATTRIBUTION, CANDIDATE_PREFIX, RELEASE, discover_candidates, discovery_key
 from professional_directory import overture_record
 from search_geography import REGIONS
 from wikidata_source import discover_page
@@ -61,6 +61,7 @@ class RegionalSource:
     prefix: str
     convert: Callable[[dict], dict | None]
     interval: int = 0
+    max_pages: int | None = None
 
 
 def regional_sources(environ, state, report):
@@ -85,7 +86,7 @@ def regional_sources(environ, state, report):
         stats["new_candidates"] += store_page(state, "openstreetmap", records, key, region + 1)
 
     def get_overture():
-        discover_candidates(state, release, report)
+        discover_candidates(state, release, report, broaden=True)
 
     def as_record(record):
         return record
@@ -103,8 +104,9 @@ def regional_sources(environ, state, report):
         )
     if environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         yield RegionalSource(
-            "overture", ATTRIBUTION, f"overture-discovery-v1:{release}", [0, ""],
+            "overture", ATTRIBUTION, discovery_key(release, True), [0, ""],
             lambda cursor: cursor[0] >= len(REGIONS), get_overture, CANDIDATE_PREFIX, overture_record,
+            max_pages=12,
         )
 
 
@@ -130,7 +132,7 @@ def collect_regions(environ, state, report, *, keep_going, accept, commit):
     for source in sources:
         version = source.discovery_key.rsplit(":", 1)[-1] if source.name == "overture" else ""
         repeat_key = f"regional-rescan-v1:{source.name}:{version}"
-        if exhausted(source) and state.entries.get(repeat_key) != week:
+        if source.name != "overture" and exhausted(source) and state.entries.get(repeat_key) != week:
             state.put(source.discovery_key, source.initial_cursor)
             state.put(f"regional-queue-v1:{source.name}", 0)
             state.put(repeat_key, week)
@@ -147,6 +149,10 @@ def collect_regions(environ, state, report, *, keep_going, accept, commit):
             metrics = report[source.name]
             if exhausted(source):
                 metrics["discovery_status"] = "exhausted"
+                pending.remove(source.name)
+                continue
+            if source.max_pages and metrics["cycles"] >= source.max_pages:
+                metrics["discovery_status"] = "page_budget_reached"
                 pending.remove(source.name)
                 continue
             remaining = next_request.get(source.name, 0) - time.monotonic()

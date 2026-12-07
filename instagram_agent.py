@@ -428,7 +428,10 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
                 report[source]["verified"] = report[source].get("verified", 0) + 1
     flush()
     if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
-        collect_official_sites(state, report, keep_going=keep_going, accept=accept, commit=flush)
+        collect_official_sites(
+            state, report, keep_going=keep_going, accept=accept, commit=flush,
+            approved_hosts=environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split(),
+        )
     if not queue_only and state:
         try:
             collect_regions(environ, state, report, keep_going=keep_going, accept=accept, commit=flush)

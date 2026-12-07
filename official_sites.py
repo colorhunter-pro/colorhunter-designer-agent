@@ -1,14 +1,17 @@
 """Verify minimal professional facts on approved, first-party websites."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
-from collector import Collector, SourceError, words
-from geography import PROFESSION
+from collector import Collector, SourceError, structured_nodes, words
+from geography import PROFESSION, russian_address
+from identity import key as identity_key
+from overture_source import CANDIDATE_PREFIX
 
 # These independent websites were found in Overture Places. Each homepage was
 # checked for robots rules and applicable usage restrictions before admission.
@@ -81,6 +84,30 @@ SOURCES = (
         r"\bроссия г тверь ул крылова\b",
         "Тверь",
     ),
+    Site(
+        "https://decart-ufa.ru/",
+        r"\bпредставиться,\s*(?P<name>[\w-]+)\s+это школа дизайна и студия\s+дизайна интерьера",
+        r"\bадрес г уфа ул коммунистическая\b",
+        "Уфа",
+    ),
+    Site(
+        "https://elit58.ru/",
+        r"^(?P<name>[\w -]+?)\s*\|\s*дизайн интерьера в пензе",
+        r"\bнаши контакты пенза ул калинина\b",
+        "Пенза",
+    ),
+    Site(
+        "https://daodecor.ru/",
+        r"(?P<name>[А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+)\s+дизайнер интерьера, хозяйка бюро",
+        r"\bдоговоренности г москва саввинская набережная\b",
+        studio=False,
+    ),
+    Site(
+        "https://www.grani-s.ru/",
+        r"^дизайн интерьера в сочи и москве:\s*студия\s+(?P<name>[\w-]+)\s*[—–-]",
+        r"\bг сочи ул невская\b",
+        "Сочи",
+    ),
 )
 TERMINAL_ERRORS = {
     "robots_denied", "invalid_robots", "source_delay_exceeds_budget",
@@ -91,8 +118,8 @@ TERMINAL_ERRORS = {
 RETRY_AFTER = 7 * 86400
 
 
-def verify_site(collector, source):
-    page = collector.page(source.url)
+def verify_site(collector, source, page=None):
+    page = page if page is not None else collector.page(source.url)
     # The first word chunks include the title. Keep separators so a name
     # selector cannot run into the navigation or a neighboring heading.
     text = " \n ".join(" ".join(part.split()) for part in page.words if part.strip())
@@ -117,33 +144,174 @@ def verify_site(collector, source):
         "verified_at": datetime.now(timezone.utc).date().isoformat(),
     }
     if source.studio:
-        record["company"] = name
+        record.update(company=name, _studio=True)
     return record
 
 
-def collect_official_sites(state, report, *, keep_going, accept, commit):
-    metrics = report["official_sites"] = Counter()
-    collector = Collector({urlsplit(source.url).netloc for source in SOURCES})
-    now = int(time.time())
-    for source in SOURCES:
-        if not keep_going():
-            break
-        key = "official-sites-v1:" + source.url
-        if state and state.entries.get(key, 0) > now:
-            metrics["checkpoint_skips"] += 1
+
+SITE_PREFIX = "official-sites-v1:"
+REFERRAL_PREFIX = "official-referral-v1:"
+COMPLETE = 2**53 - 1
+WORKERS = 8
+EXCLUDED_DOMAINS = {
+    "inmyroom.ru", "addawards.ru", "design-mate.ru", "luxe-design.ru",
+    "lovi-insight.ru", "loviinsight.ru", "pinwin.su", "houzz.ru", "houzz.com",
+    "profi.ru", "avito.ru", "fordecor.ru", "salon.ru", "interior.ru",
+    "prorusdesign.ru", "addapro.ru", "clubcomplect.ru", "instagram.com",
+    "vk.com", "t.me", "behance.net", "2gis.ru", "yandex.ru", "taplink.cc",
+}
+PRACTICE_LINK = re.compile(
+    r"студи\w* дизайн\w* интерьер|интерьерн\w* (?:бюро|студи)|архитектурн\w* бюро"
+    r"|interior design (?:studio|bureau)|дизайнер\w* интерьер", re.I
+)
+
+
+def domain(raw):
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname or ""
+        if parts.scheme not in {"http", "https"} or parts.netloc.lower() != host:
+            return None
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*", host):
+            return None
+        if any(host == blocked or host.endswith("." + blocked) for blocked in EXCLUDED_DOMAINS):
+            return None
+        return host
+    except (ValueError, AttributeError):
+        return None
+
+
+def referrals(page, origin):
+    urls = {}
+    for href, label in page.anchors:
+        if not PRACTICE_LINK.search(words(label)):
             continue
-        metrics["checked"] += 1
         try:
-            record = verify_site(collector, source)
-        except SourceError as error:
-            reason = str(error)
-            metrics[reason] += 1
-            retry = now + RETRY_AFTER if reason not in TERMINAL_ERRORS else 2**53 - 1
+            url = urljoin(origin, href)
+        except ValueError:
+            continue
+        host = domain(url)
+        if host and host.removeprefix("www.") != domain(origin).removeprefix("www."):
+            urls.setdefault(REFERRAL_PREFIX + host, {"website": f"https://{host}/", "referrer": origin})
+        if len(urls) >= 20:
+            break
+    return urls
+
+
+def verify_structured(page, url, expected_names):
+    records = {}
+    ambiguous = False
+    visible = " " + words(" ".join(page.words)) + " "
+    for node in structured_nodes(page.structured):
+        kind = node.get("@type")
+        if kind not in ("Organization", "LocalBusiness", "ProfessionalService", "Person"):
+            continue
+        name, page_url = node.get("name"), node.get("url")
+        if not isinstance(name, str) or not 2 <= len(name.strip()) <= 150:
+            continue
+        normal = identity_key(name)
+        if not normal or not isinstance(page_url, str) or domain(page_url) != domain(url):
+            continue
+        if expected_names and normal not in expected_names:
+            continue
+        description = node.get("jobTitle") if kind == "Person" else node.get("description")
+        address = node.get("address")
+        if (not isinstance(description, str) or not PROFESSION.search(description)
+                or not isinstance(address, dict) or f" {words(name)} " not in visible
+                or not PROFESSION.search(visible)):
+            continue
+        country = address.get("addressCountry")
+        if isinstance(country, dict):
+            country = country.get("name")
+        city = russian_address(country, address.get("addressLocality"))
+        if not city:
+            continue
+        if normal in records and records[normal]["city"] != city:
+            ambiguous = True
+        record = {"name": name.strip(), "city": city, "_geography": "RU", "website": url,
+                  "source_url": url, "specialization": "Дизайн интерьеров",
+                  "verified_at": datetime.now(timezone.utc).date().isoformat()}
+        if kind != "Person":
+            record.update(company=name.strip(), _studio=True)
+        records[normal] = record
+    if len(records) != 1 or ambiguous:
+        raise SourceError("name_or_specialization_unconfirmed")
+    return next(iter(records.values()))
+
+
+def site_queue(state, supplied_hosts, report):
+    queue = {source.url: (source, set()) for source in SOURCES}
+    selected = {domain(url).removeprefix("www.") for url in queue}
+    hosts = {value for value in supplied_hosts if domain("https://" + value) == value}
+    leads = {}
+    if state:
+        for key, entry in state.entries.items():
+            if key.startswith(CANDIDATE_PREFIX):
+                sites, name = entry.get("websites", ()), identity_key(entry.get("name"))
+            elif key.startswith(REFERRAL_PREFIX):
+                sites, name = (entry["website"],), ""
+            else:
+                continue
+            for site in sites:
+                host = domain(site)
+                if host:
+                    names = leads.setdefault(host, set())
+                    if name:
+                        names.add(name)
+    report["overture_or_referral_hosts"] = len(leads)
+    report["hosts_waiting_for_approval"] = sum(
+        host not in hosts and host.removeprefix("www.") not in selected for host in leads
+    )
+    for host in sorted(hosts & leads.keys()):
+        grouped = host.removeprefix("www.")
+        if grouped not in selected:
+            queue[f"https://{host}/"] = (None, leads[host])
+            selected.add(grouped)
+    return queue
+
+
+def inspect_site(url, source, expected_names):
+    collector = Collector({domain(url)})
+    try:
+        page = collector.page(url)
+        record = verify_site(collector, source, page) if source else verify_structured(page, url, expected_names)
+        return record, referrals(page, url), None
+    except SourceError as error:
+        return None, {}, str(error)
+
+
+def collect_official_sites(state, report, *, keep_going, accept, commit, approved_hosts=()):
+    metrics = report["official_sites"] = Counter()
+    now = int(time.time())
+    tasks = []
+    for url, candidate in site_queue(state, approved_hosts, metrics).items():
+        if state and state.entries.get(SITE_PREFIX + url, 0) > now:
+            metrics["checkpoint_skips"] += 1
         else:
-            if accept(record):
-                metrics["verified"] += 1
+            tasks.append((url, *candidate))
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for start in range(0, len(tasks), WORKERS):
+            if not keep_going():
+                break
+            batch = tasks[start:start + WORKERS]
+            futures = [pool.submit(inspect_site, *task) for task in batch]
+            saved = {}
+            for (url, _, _), future in zip(batch, futures):
+                metrics["checked"] += 1
+                record, hints, reason = future.result()
+                if reason:
+                    metrics[reason] += 1
+                    retry = COMPLETE if reason in TERMINAL_ERRORS else now + RETRY_AFTER
+                else:
+                    if accept(record):
+                        metrics["verified"] += 1
+                    for k, hint in hints.items():
+                        if k not in saved and state and k not in state.entries:
+                            saved[k] = hint
+                            metrics["referrals_discovered"] += 1
+                    retry = COMPLETE
+                saved[SITE_PREFIX + url] = retry
+            # Only mark a batch complete once the existing writer verified it.
             commit()
-            retry = 2**53 - 1
-        if state:
-            state.put(key, retry)
-            state.flush()
+            if state:
+                state.put_many(saved)

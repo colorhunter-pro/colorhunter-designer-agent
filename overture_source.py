@@ -66,7 +66,12 @@ def assets(release, bounds):
             if xmin <= east and xmax >= west and ymin <= north and ymax >= south]
 
 
-def query(release, region, last_id, paths=None):
+def discovery_key(release, broaden=False):
+    version = 2 if broaden else 1
+    return f"overture-discovery-v{version}:{release}"
+
+
+def query(release, region, last_id, paths=None, *, broaden=False):
     import duckdb
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
@@ -84,25 +89,32 @@ def query(release, region, last_id, paths=None):
         db.execute("INSTALL spatial FROM 'https://extensions.duckdb.org'")
         db.execute("LOAD spatial")
         params = [paths, west, east, south, north, BOUNDARY.read_text(encoding="utf-8")]
+        category = "(taxonomy.primary = 'interior_design' OR list_contains(taxonomy.alternates, 'interior_design'))"
+        selection = category
+        if broaden:
+            # Broader name matches are leads only and need first-party evidence.
+            selection += """ OR (len(websites) > 0 AND
+                regexp_matches(lower(names.primary), 'дизайн[а-яё]* интерь|интерьерн[а-яё]* дизайн|interior design|design interiors'))"""
         return db.execute(f"""
-            SELECT id, names.primary, websites, socials, addresses
+            SELECT id, names.primary, websites, socials, addresses, coalesce({category}, false)
             FROM read_parquet(?, hive_partitioning = true)
             WHERE bbox.xmin >= ? AND bbox.xmax <= ?
               AND bbox.ymin >= ? AND bbox.ymax <= ?
               AND ST_Intersects(ST_GeomFromGeoJSON(?), ST_Point(bbox.xmin, bbox.ymin))
-              AND (taxonomy.primary = 'interior_design'
-                   OR list_contains(taxonomy.alternates, 'interior_design'))
+              AND ({selection})
               AND names.primary IS NOT NULL AND id > ?
             ORDER BY id LIMIT ?
         """, [*params, last_id, PAGE_SIZE]).fetchall()
 
 
-def fetch_page(release, region, last_id):
+def fetch_page(release, region, last_id, *, broaden=False):
     try:
         paths = assets(release, REGIONS[region])
         if not paths:
             return []
         args = [sys.executable, __file__, release, str(region), last_id, json.dumps(paths)]
+        if broaden:
+            args.append("--broaden")
         process = subprocess.run(
             args, capture_output=True, check=True, timeout=100,
         )
@@ -135,14 +147,15 @@ def public_links(values):
     return list(links)
 
 
-def discover_candidates(state, release, report):
-    cursor_key = f"overture-discovery-v1:{release}"
+def discover_candidates(state, release, report, *, broaden=False):
+    cursor_key = discovery_key(release, broaden)
     region, last_id = state.entries.get(cursor_key, [0, ""])
     metrics = report["overture"]
     if region >= len(REGIONS):
         metrics["discovery_status"] = "exhausted"
     else:
-        rows = fetch_page(release, region, last_id)
+        rows = (fetch_page(release, region, last_id, broaden=True) if broaden
+                else fetch_page(release, region, last_id))
         metrics["leads"] += len(rows)
         entries = {}
         for place_id, name, websites, socials, *extra in rows:
@@ -157,6 +170,7 @@ def discover_candidates(state, release, report):
                 "place_id": place_id, "release": release, "name": name,
                 "websites": public_links(websites), "socials": public_links(socials),
                 "verification_status": "pending", "addresses": extra[0] if extra else [],
+                "discovery_only": len(extra) > 1 and not extra[1],
             }
             metrics["new_candidates"] += 1
         # Persist every candidate before moving the cursor. A replay skips stored IDs.
@@ -257,4 +271,5 @@ def collect(environ, state, hosts, verify, accept, report, *, keep_going, commit
 
 if __name__ == "__main__":
     paths = json.loads(sys.argv[4]) if len(sys.argv) > 4 else None
-    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3], paths)))
+    print(json.dumps(query(sys.argv[1], int(sys.argv[2]), sys.argv[3], paths,
+                           broaden="--broaden" in sys.argv[5:])))
