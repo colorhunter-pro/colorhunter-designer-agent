@@ -185,8 +185,7 @@ class Collector:
             raise rules
         return rules
 
-    def verify(self, candidate, *, discover_profile=False, overture_person=False, optional_profile=False):
-        url = candidate["source_url"]
+    def page(self, url):
         origin = source_origin(url, self.allowed_hosts)
         rules, denials = self.robots(origin)
         parts = urlsplit(url)
@@ -208,6 +207,11 @@ class Collector:
         page = Page()
         page.feed(content)
         page.close()
+        return page
+
+    def verify(self, candidate, *, discover_profile=False, overture_person=False, optional_profile=False):
+        url = candidate["source_url"]
+        page = self.page(url)
         profiles = set()
         for link in page.links:
             try:
