@@ -4,22 +4,28 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.message import Message
+from email.utils import parsedate_to_datetime
 import http.client
 from ipaddress import ip_address
 import re
 import socket
+import ssl
 import time
 from urllib.parse import urljoin, urlsplit
 
 from collector import AGENT, Collector, SourceError, words
 from official_sites import (
-    SOURCES, WORKERS, domain, referrals, registry_hosts, verify_structured,
+    POLICY_LEGACY, POLICY_QUEUES, SITE_BLOCK_REASONS, SOURCES, WORKERS, blocked_policy_hosts, domain,
+    referrals, registry_hosts, verify_structured,
 )
 
-PREFIX = "official-policy-v1:"
 PER_RUN = 64
 MAX_BYTES = 500_000
 TIMEOUT = 8
+AUDIT_SECONDS = 180
+MAX_ATTEMPTS = 4
+TEMPORARY = {"source_transport", "source_timeout", "source_http_408", "source_http_429",
+             "source_http_500", "source_http_502", "source_http_503", "source_http_504"}
 LICENSES = {
     "/publicdomain/zero/1.0": "https://creativecommons.org/publicdomain/zero/1.0/",
     "/licenses/by/4.0": "https://creativecommons.org/licenses/by/4.0/",
@@ -36,8 +42,17 @@ RESTRICTION = re.compile(
 )
 CHALLENGE = re.compile(r"just a moment|verify you are human|making sure you.re not a bot|"
                        r"checking your browser|пройдите проверку|пройдите защиту|captcha challenge", re.I)
-BLOCKS = {"robots_denied", "source_http_401", "source_http_403",
-          "source_http_429", "access_challenge", "non_public_destination"}
+AUTOMATION = (
+    r"(?:парсинг\w*|скрейпинг\w*|(?:веб |web )?scraping|automated (?:collection|access|extraction)|"
+    r"автоматизир\w* (?:сбор|доступ|извлечение)|использовани\w* (?:ботов|роботов))"
+)
+PROHIBITED = re.compile(
+    rf"(?:{AUTOMATION}\s+(?:(?:is|are)\s+)?(?:strictly\s+)?"
+    rf"(?:prohibited|forbidden|not (?:allowed|permitted)|запрещ\w*|не допуска\w*)"
+    rf"|(?<!не )(?:запрещ\w*|не допуска\w*)\s+(?:люб\w*\s+)?{AUTOMATION}"
+    rf"|(?:must not|may not|do not)\s+(?:use|perform|conduct|engage in)\s+{AUTOMATION})",
+    re.I,
+)
 
 
 def public_address(host):
@@ -58,6 +73,7 @@ class PublicCollector(Collector):
         self.host = host
         self.address = None
         self.robots_http = None
+        self.retry_after = 0
 
     def fetch(self, url, origin, content_type, delay=2):
         if domain(url) != self.host or urlsplit(url).scheme != "https":
@@ -81,6 +97,8 @@ class PublicCollector(Collector):
             if content_type == "text/plain":
                 self.robots_http = response.status
             if response.status != 200:
+                if response.status in (429, 503):
+                    self.retry_after = retry_after_timestamp(response.getheader("Retry-After"), time.time())
                 raise SourceError(f"source_http_{response.status}")
             headers = Message()
             headers["Content-Type"] = response.getheader("Content-Type") or "application/octet-stream"
@@ -92,11 +110,32 @@ class PublicCollector(Collector):
                 if not chunk:
                     return body.decode(headers.get_content_charset() or "utf-8", errors="replace")
                 body.extend(chunk)
-            raise SourceError("source_response_limit")
+            raise SourceError("source_response_limit" if len(body) > MAX_BYTES else "source_timeout")
+        except ssl.SSLCertVerificationError:
+            raise SourceError("source_tls_certificate") from None
         except (OSError, http.client.HTTPException, UnicodeError, LookupError, ValueError):
             raise SourceError("source_transport") from None
         finally:
             connection.close()
+
+
+def retry_after_timestamp(value, now):
+    if not value:
+        return 0
+    if value.isascii() and value.isdecimal() and len(value) <= 12:
+        return int(now) + int(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return int(retry_at.timestamp())
+    except (ValueError, OverflowError, TypeError):
+        return 0
+
+
+def check_direct_prohibition(text):
+    if PROHIBITED.search(" ".join(text.split())):
+        raise SourceError("automated_collection_prohibited")
 
 
 def policy_links(page, root):
@@ -142,13 +181,18 @@ def audit_host(host, names):
         text = " ".join(page.words)
         if CHALLENGE.search(text[:2500]):
             raise SourceError("access_challenge")
+        check_direct_prohibition(text)
         links = policy_links(page, root)
         inspected["policy_urls"] = links[:4]
         if len(links) > 4 or any(domain(url) != host or not url.startswith(root) for url in links):
             raise SourceError("policy_scope_needs_review")
         for url in links:
             policy = collector.page(url)
-            text += " " + " ".join(policy.words)
+            policy_text = " ".join(policy.words)
+            if CHALLENGE.search(policy_text[:2500]):
+                raise SourceError("access_challenge")
+            check_direct_prohibition(policy_text)
+            text += " " + policy_text
         if RESTRICTION.search(words(text)):
             raise SourceError("policy_restriction_or_conflict")
         license_url = explicit_license(page)
@@ -163,12 +207,53 @@ def audit_host(host, names):
         return inspected, record, referrals(page, root)
     except SourceError as error:
         reason = str(error)
-        inspected.update(status="blocked" if reason in BLOCKS else "manual_review", reason=reason)
+        status = "blocked" if reason in SITE_BLOCK_REASONS else "deferred" if reason in TEMPORARY else "manual_review"
+        inspected.update(status=status, reason=reason)
+        if status == "deferred" and isinstance(collector.retry_after, int):
+            inspected["retry_after"] = collector.retry_after
     except ValueError:
         inspected.update(status="manual_review", reason="invalid_policy_url")
     finally:
         inspected["robots_http"] = collector.robots_http if isinstance(collector.robots_http, int) else None
     return inspected, None, {}
+
+
+def saved_decisions(state):
+    decisions = {}
+    migrations = {}
+    for key, result in state.entries.items():
+        prefix, _, host = key.partition(":")
+        prefix += ":"
+        if prefix == POLICY_LEGACY:
+            result = dict(result, host=host)
+            if result["status"] == "manual_review" and result["reason"] in TEMPORARY:
+                checked = datetime.fromisoformat(result["checked_at"]).timestamp()
+                result.update(status="deferred", attempts=1, retry_at=int(checked) + 3600)
+            migrations[POLICY_QUEUES[result["status"]] + host.removeprefix("www.")] = result
+        elif prefix in POLICY_QUEUES.values():
+            decisions.setdefault(host, []).append(result)
+    migrated = {}
+    for key, result in migrations.items():
+        host = result["host"].removeprefix("www.")
+        if host not in decisions:
+            decisions[host] = [result]
+            migrated[key] = result
+    if migrated:
+        state.put_many(migrated)
+    return {
+        host: max(results, key=lambda result: (result["status"] == "blocked", result["checked_at"]))
+        for host, results in decisions.items()
+    }
+
+
+def schedule_retry(result, previous, now):
+    attempts = previous.get("attempts", 0) + 1
+    result["attempts"] = attempts
+    if attempts >= MAX_ATTEMPTS:
+        result.update(status="manual_review", last_failure=result["reason"], reason="temporary_retry_limit")
+    else:
+        delay = min(24, 2 ** (attempts - 1)) * 3600
+        result["retry_at"] = max(now + delay, result.get("retry_after", 0))
 
 
 def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_hosts=()):
@@ -178,40 +263,55 @@ def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_
         return
     approved = {value.removeprefix("www.") for value in approved_hosts}
     approved.update(domain(source.url).removeprefix("www.") for source in SOURCES)
-    audited = {
-        key[len(PREFIX):]: result for key, result in state.entries.items() if key.startswith(PREFIX)
-    }
-    for result in audited.values():
+    decisions = saved_decisions(state)
+    for result in decisions.values():
         stats[f"previous_{result['status']}"] += 1
-    visited = set(approved)
-    visited.update(host.removeprefix("www.") for host in audited)
-    pending = []
+    now = int(time.time())
+    deadline = time.monotonic() + AUDIT_SECONDS
+    seen = approved | blocked_policy_hosts(state)
+    fresh, due = [], []
     for host, names in registry_hosts(state).items():
         canonical = host.removeprefix("www.")
-        if canonical not in visited:
-            pending.append((host, names))
-            visited.add(canonical)
-    stats["pending_before"] = len(pending)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        previous = decisions.get(canonical)
+        if previous is None:
+            fresh.append((host, names, {}))
+        elif previous["status"] == "deferred":
+            if previous["retry_at"] <= now:
+                # Retry the original origin, never an alternate host.
+                due.append((previous["host"], names, previous))
+            else:
+                stats["cooldown"] += 1
+    # Reserve most of each run for fresh domains while continuing due retries.
+    due.sort(key=lambda task: task[2]["retry_at"])
+    retry_slots = PER_RUN if not fresh else PER_RUN // 4
+    pending = due[:retry_slots] + fresh[:PER_RUN - min(len(due), retry_slots)]
+    stats["pending_before"] = len(fresh) + len(due)
     stats["checked"] = 0
     stats["insert_candidates"] = 0
     stats["reasons"] = Counter()
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for start in range(0, min(len(pending), PER_RUN), WORKERS):
-            if not keep_going():
+        for start in range(0, len(pending), WORKERS):
+            if not keep_going() or time.monotonic() >= deadline:
                 break
-            batch = pending[start:min(start + WORKERS, PER_RUN)]
-            jobs = {pool.submit(audit_host, host, names): host for host, names in batch}
+            batch = pending[start:start + WORKERS]
+            jobs = {pool.submit(audit_host, host, names): (host, previous) for host, names, previous in batch}
             saved = {}
             for future in as_completed(jobs):
-                host = jobs[future]
+                host, previous = jobs[future]
                 result, record, hints = future.result()
+                result["host"] = host
+                if result["status"] == "deferred":
+                    schedule_retry(result, previous, int(time.time()))
                 stats["checked"] += 1
                 stats[result["status"]] += 1
                 stats["reasons"][result["reason"]] += 1
                 if record and accept(record):
                     commit()
                     stats["insert_candidates"] += 1
-                saved[PREFIX + host] = result
+                saved[POLICY_QUEUES[result["status"]] + host.removeprefix("www.")] = result
                 saved.update({key: value for key, value in hints.items() if key not in state.entries})
             state.put_many(saved)
     stats["pending_after"] = stats["pending_before"] - stats["checked"]
