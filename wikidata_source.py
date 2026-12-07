@@ -109,7 +109,7 @@ def prepare_public(bindings):
 REGIONAL_PAGE = 100
 
 
-def discover_page(phase, after):
+def discover_page(phase, after, *, studios=False):
     """Page by item URI through metro work locations, then the national result."""
     if phase not in (0, 1) or after and not re.fullmatch(r"https?://www\.wikidata\.org/entity/Q[1-9]\d*", after):
         raise SourceError("wikidata_invalid_cursor")
@@ -126,9 +126,16 @@ def discover_page(phase, after):
             ?city wdt:P17 wd:Q159; rdfs:label ?locationLabel.
             FILTER(LANG(?locationLabel) = "ru")
         """
+    classification = "?person wdt:P31 wd:Q5; wdt:P106 wd:Q2133309."
+    if studios:
+        geography = geography.replace("wdt:P937", "wdt:P159")
+        classification = """
+            ?person wdt:P101 wd:Q179232; wdt:P31/wdt:P279* wd:Q43229.
+            FILTER NOT EXISTS { ?person wdt:P576 ?closed. }
+        """
     query = f"""
         SELECT ?person (SAMPLE(?label) AS ?name) (SAMPLE(?site) AS ?website) (SAMPLE(?locationLabel) AS ?cityLabel) WHERE {{
-            ?person wdt:P31 wd:Q5; wdt:P106 wd:Q2133309.
+            {classification}
             {geography}
             FILTER(STR(?person) > {json.dumps(after)})
             OPTIONAL {{ ?person wdt:P856 ?site. }}
@@ -142,6 +149,9 @@ def discover_page(phase, after):
         payload = read_url(url, {"User-Agent": USER_AGENT, "Accept": "application/sparql-results+json"})
         bindings = json.loads(payload)["results"]["bindings"]
         records, metrics = prepare_public(bindings)
+        if studios:
+            for record in records:
+                record.update(company=record["name"], _studio=True)
         if len(bindings) < REGIONAL_PAGE:
             return records, metrics, [phase + 1, ""]
         last = bindings[-1]["person"]["value"]
