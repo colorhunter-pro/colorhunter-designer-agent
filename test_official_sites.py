@@ -42,6 +42,6 @@ class OfficialSitesTests(unittest.TestCase):
             collect_official_sites(state, {}, commit=Mock(side_effect=RuntimeError), **args)
         self.assertNotIn(SITE_PREFIX + url, state.entries)
         collect_official_sites(state, {}, commit=Mock(), **args)
-        self.assertEqual(state.entries[SITE_PREFIX + url], COMPLETE)
+        self.assertEqual(state.entries[SITE_PREFIX + url], {"retry_at": COMPLETE, "reason": "verified"})
         collect_official_sites(state, {}, commit=Mock(), **args)
         self.assertEqual(inspect.call_count, 2)

@@ -529,6 +529,9 @@ def main():
             report["outcome"] = "source_budget_exhausted"
         elif args.limit is not None and report["verified"] >= args.limit:
             report["outcome"] = "diagnostic_limit_reached"
+        elif (measured == 0 and report.get("official_sites", {}).get("hosts_waiting_for_approval")
+              and not report["official_sites"]["ready"]):
+            report["outcome"] = "awaiting_official_site_approval"
         else:
             report["outcome"] = "available_candidates_processed"
         print(json.dumps(report, sort_keys=True))
