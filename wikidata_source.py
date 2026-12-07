@@ -132,6 +132,11 @@ def discover_page(phase, after, *, studios=False):
         classification = """
             ?person wdt:P101 wd:Q179232; wdt:P31/wdt:P279* wd:Q43229.
             FILTER NOT EXISTS { ?person wdt:P576 ?closed. }
+            FILTER(EXISTS { ?person wdt:P31 wd:Q4387609. } || EXISTS {
+                ?person schema:description ?description.
+                FILTER(LANG(?description) IN ("ru", "en"))
+                FILTER(REGEX(STR(?description), "студи[яию] дизайна интерьер|interior design (studio|firm|bureau)", "i"))
+            })
         """
     query = f"""
         SELECT ?person (SAMPLE(?label) AS ?name) (SAMPLE(?site) AS ?website) (SAMPLE(?locationLabel) AS ?cityLabel) WHERE {{
