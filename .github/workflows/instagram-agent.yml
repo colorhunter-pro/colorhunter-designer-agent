@@ -65,12 +65,11 @@ jobs:
           OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
           INSTAGRAM_STATE_SPREADSHEET_ID: ${{ env.OVERTURE_STATE }}
           INSTAGRAM_ENABLE_OVERTURE: ${{ vars.INSTAGRAM_ENABLE_OVERTURE || 'true' }}
-          INSTAGRAM_OVERTURE_RELEASE: ${{ vars.INSTAGRAM_OVERTURE_RELEASE }}
+          INSTAGRAM_SOURCE_BUDGET_SECONDS: ${{ vars.INSTAGRAM_SOURCE_BUDGET_SECONDS }}
+          INSTAGRAM_OVERTURE_RELEASE: ${{ vars.INSTAGRAM_OVERTURE_RELEASE || 'auto' }}
           INSTAGRAM_ENABLE_OSM: ${{ vars.INSTAGRAM_ENABLE_OSM || 'true' }}
           INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA || 'true' }}
           INSTAGRAM_IMPORT_REVIEW_QUEUE: ${{ inputs.import_review_queue == true && 'true' || 'false' }}
-          INSTAGRAM_ENABLE_TAVILY: ${{ vars.INSTAGRAM_ENABLE_TAVILY == 'true' && (github.event_name == 'schedule' || inputs.write == true) && 'true' || 'false' }}
-          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
           INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}

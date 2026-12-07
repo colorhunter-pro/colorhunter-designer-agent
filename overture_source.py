@@ -20,6 +20,25 @@ CANDIDATE_PREFIX = "overture-candidate-v1:"
 ATTRIBUTION = "Overture Maps Foundation, Places (CDLA-Permissive-2.0 / Apache-2.0): https://docs.overturemaps.org/guides/places/"
 
 
+def current_release():
+    """Find a published release from the official Overture STAC catalog."""
+    try:
+        index = json.loads(read_url("https://stac.overturemaps.org/catalog.json",
+                                    {"User-Agent": "ColorHunterDirectoryProbe"}, max_body=512_000))
+        releases = []
+        for link in index["links"]:
+            if link.get("rel") != "child":
+                continue
+            match = re.fullmatch(r"https://stac\.overturemaps\.org/(\d{4}-\d{2}-\d{2}\.\d+)/catalog\.json",
+                                 link.get("href", ""))
+            if match:
+                releases.append(match[1])
+        return max(releases, key=lambda version: (version.split(".")[0], int(version.split(".")[1])),
+                   default=RELEASE)
+    except (OSError, http.client.HTTPException, SourceError, ValueError, TypeError, KeyError, AttributeError):
+        return RELEASE
+
+
 @lru_cache(maxsize=2)
 def asset_index(release):
     base = f"https://stac.overturemaps.org/{release}/places/place/"

@@ -11,8 +11,8 @@ import time
 import urllib.error
 from urllib.parse import unquote, urlsplit
 
-from checkpoint import Checkpoint, EvidenceCache
-from overture_source import CANDIDATE_PREFIX, collect as collect_overture
+from checkpoint import Checkpoint, CollectionVolume, EvidenceCache
+from overture_source import CANDIDATE_PREFIX, collect as collect_overture, current_release
 from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
@@ -25,6 +25,7 @@ from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, Shee
 
 FIRST_MILESTONE = 50_000
 HOURLY_TARGET = 50
+DAILY_TARGET = 1200
 CANDIDATE_BATCH_SIZE = 50
 WRITE_BATCH_SIZE = 50
 SOURCE_BUDGET_SECONDS = 40 * 60
@@ -64,7 +65,7 @@ def reviewed_batch(environ, report=None, *, tavily_audit=None, regional=False):
         jobs["wikidata"] = lambda: discover(approved_hosts, public_directory=True), ()
     if not regional and environ.get("INSTAGRAM_ENABLE_OSM") == "true":
         jobs["openstreetmap"] = lambda: discover_studios(include_candidates=True, public_directory=True), ()
-    if environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
+    if environ.get("GITHUB_EVENT_NAME") != "schedule" and environ.get("INSTAGRAM_ENABLE_TAVILY") == "true":
         jobs["tavily"] = tavily_candidates, (environ, approved_hosts, tavily_audit)
 
     batch = []
@@ -273,7 +274,11 @@ def enrich_contacts(record):
 
 
 def run(environ, write, report, row_limit=None, *, tavily_audit=None):
-    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
+    budget = int(environ.get("INSTAGRAM_SOURCE_BUDGET_SECONDS") or SOURCE_BUDGET_SECONDS)
+    if not 30 <= budget <= SOURCE_BUDGET_SECONDS:
+        raise SourceError("invalid_source_budget_seconds")
+    report["source_budget_seconds"] = budget
+    deadline = time.monotonic() + budget
     sheets = Sheets(
         environ.get("SPREADSHEET_ID", ""),
         environ.get("SHEETS_ACCESS_TOKEN", ""),
@@ -302,6 +307,22 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             environ, report, tavily_audit=tavily_audit, regional=state is not None
         )
 
+    if (state and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true"
+            and environ.get("INSTAGRAM_OVERTURE_RELEASE") == "auto"):
+        environ = {**environ, "INSTAGRAM_OVERTURE_RELEASE": current_release()}
+        report["overture_release"] = environ["INSTAGRAM_OVERTURE_RELEASE"]
+
+    volume = None
+    if state and write and environ.get("GITHUB_EVENT_NAME") == "schedule" and environ.get("GITHUB_RUN_ID"):
+        volume = CollectionVolume(state, environ["GITHUB_RUN_ID"])
+
+    def report_volume():
+        if volume:
+            report["confirmed_scheduled_24h"] = volume.last_day(int(time.time()))
+            report["daily_shortfall"] = max(0, DAILY_TARGET - report["confirmed_scheduled_24h"])
+            report["daily_target_met"] = report["daily_shortfall"] == 0
+
+    report_volume()
     evidence_cache = EvidenceCache(state, queue_review=write)
     report["evidence_cache"] = evidence_cache.metrics
     report["source_http_requests"] = collector.requests
@@ -329,8 +350,12 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         if rows:
             # An ambiguous append stops this cycle; the next one re-reads both tabs.
             report["write_status"] = "unconfirmed"
-            report["inserted"] += sheets.append_and_verify(rows)
+            confirmed = sheets.append_and_verify(rows)
+            report["inserted"] += confirmed
             report["write_status"] = "verified"
+            if volume:
+                volume.record(confirmed, int(time.time()))
+                report_volume()
             report["target_after_confirmed"] = target_count + len(rows)
         report["first_milestone_reached"] = target_count + len(rows) >= FIRST_MILESTONE
         pending.clear()
@@ -486,7 +511,7 @@ def main():
             report["inserted"] = None
         confirmed = report["inserted"]
         report["hourly_target"] = HOURLY_TARGET
-        report["daily_target"] = HOURLY_TARGET * 24
+        report["daily_target"] = DAILY_TARGET
         report["first_milestone"] = FIRST_MILESTONE
         measured = confirmed if args.write else report["verified"]
         report["run_shortfall"] = None if measured is None else max(0, HOURLY_TARGET - measured)

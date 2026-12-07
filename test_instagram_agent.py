@@ -398,3 +398,14 @@ class IndependentSourcesTests(unittest.TestCase):
         for count in (True, "unknown", -1, None):
             self.assertNotIn("followers", instagram_agent.reviewed_candidate({**manual, "followers": count}))
         self.assertEqual(instagram_agent.reviewed_candidate({**manual, "followers": 0})["followers"], 0)
+
+
+class ScheduledProviderPolicyTests(unittest.TestCase):
+    def test_schedule_ignores_tavily_switch(self):
+        with patch.object(instagram_agent, "discover_portfolios") as tavily:
+            _, _, automatic = instagram_agent.reviewed_batch({
+                "GITHUB_EVENT_NAME": "schedule",
+                "INSTAGRAM_ENABLE_TAVILY": "true",
+            })
+        tavily.assert_not_called()
+        self.assertNotIn("tavily", automatic)
