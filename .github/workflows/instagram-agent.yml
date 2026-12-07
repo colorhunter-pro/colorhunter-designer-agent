@@ -2,6 +2,7 @@ name: Instagram designer directory
 on:
   schedule:
     - cron: '17 * * * *'
+    - cron: '47 * * * *'
   workflow_dispatch:
     inputs:
       tavily_audit:

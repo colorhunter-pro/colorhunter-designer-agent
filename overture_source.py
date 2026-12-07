@@ -118,7 +118,16 @@ def fetch_page(release, region, last_id, *, broaden=False):
         process = subprocess.run(
             args, capture_output=True, check=True, timeout=100,
         )
-        return json.loads(process.stdout)
+        rows = json.loads(process.stdout)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, list) or len(row) != 6
+            or not isinstance(row[0], str) or not isinstance(row[1], str)
+            or any(value is not None and not isinstance(value, list) for value in row[2:5])
+            or not isinstance(row[5], bool)
+            for row in rows
+        ):
+            raise SourceError("overture_invalid_page")
+        return rows
     except (subprocess.SubprocessError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         raise SourceError("overture_unavailable") from None
 

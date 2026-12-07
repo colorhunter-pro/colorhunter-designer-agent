@@ -211,8 +211,8 @@ def audit_host(host, names):
         inspected.update(status=status, reason=reason)
         if status == "deferred" and isinstance(collector.retry_after, int):
             inspected["retry_after"] = collector.retry_after
-    except ValueError:
-        inspected.update(status="manual_review", reason="invalid_policy_url")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        inspected.update(status="manual_review", reason="invalid_policy_or_page")
     finally:
         inspected["robots_http"] = collector.robots_http if isinstance(collector.robots_http, int) else None
     return inspected, None, {}
@@ -256,7 +256,7 @@ def schedule_retry(result, previous, now):
         result["retry_at"] = max(now + delay, result.get("retry_after", 0))
 
 
-def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_hosts=()):
+def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_hosts=(), expanded=False):
     stats = report["official_site_policy"] = Counter()
     if state is None:
         stats["missing_checkpoint"] = 1
@@ -267,7 +267,8 @@ def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_
     for result in decisions.values():
         stats[f"previous_{result['status']}"] += 1
     now = int(time.time())
-    deadline = time.monotonic() + AUDIT_SECONDS
+    domain_budget = PER_RUN + 32 if expanded else PER_RUN
+    deadline = time.monotonic() + (AUDIT_SECONDS + 60 if expanded else AUDIT_SECONDS)
     seen = approved | blocked_policy_hosts(state)
     fresh, due = [], []
     for host, names in registry_hosts(state).items():
@@ -286,8 +287,8 @@ def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_
                 stats["cooldown"] += 1
     # Reserve most of each run for fresh domains while continuing due retries.
     due.sort(key=lambda task: task[2]["retry_at"])
-    retry_slots = PER_RUN if not fresh else PER_RUN // 4
-    pending = due[:retry_slots] + fresh[:PER_RUN - min(len(due), retry_slots)]
+    retry_slots = domain_budget if not fresh else domain_budget // 4
+    pending = due[:retry_slots] + fresh[:domain_budget - min(len(due), retry_slots)]
     stats["pending_before"] = len(fresh) + len(due)
     stats["checked"] = 0
     stats["insert_candidates"] = 0

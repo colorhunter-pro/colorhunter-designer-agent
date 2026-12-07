@@ -409,3 +409,44 @@ class ScheduledProviderPolicyTests(unittest.TestCase):
             })
         tavily.assert_not_called()
         self.assertNotIn("tavily", automatic)
+
+class ContinuousCollectionTests(unittest.TestCase):
+    def test_second_empty_cycle_expands_after_a_source_failure(self):
+        sheets = Mock()
+        index = Identities()
+        index.target_count = 50_001
+        sheets.snapshot.return_value = (set(), index)
+        state = Mock()
+        state.entries = {}
+        state.put.side_effect = state.entries.__setitem__
+
+        def regions(environ, state, report, **kwargs):
+            report["overture"] = {"discovery_status": "page_budget_reached"}
+
+        def policy(state, report, **kwargs):
+            report["official_site_policy"] = {"pending_after": 33}
+
+        def summary():
+            return {"source_errors": instagram_agent.Counter(), "identity_checks": instagram_agent.Counter(),
+                    "inserted": 0, "verified": 0, "duplicate": 0}
+
+        environ = {
+            "SPREADSHEET_ID": "primary", "INSTAGRAM_STATE_SPREADSHEET_ID": "private",
+            "INSTAGRAM_ENABLE_OFFICIAL_POLICY": "true", "INSTAGRAM_ENABLE_OPEN_CHANNELS": "true",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+        }
+        with patch.object(instagram_agent, "Sheets", return_value=sheets), \
+                patch.object(instagram_agent, "Checkpoint", return_value=state), \
+                patch.object(instagram_agent, "collect_open_channels", side_effect=SourceError("network")), \
+                patch.object(instagram_agent, "collect_regions", side_effect=regions) as region_run, \
+                patch.object(instagram_agent, "collect_policy_sites", side_effect=policy) as audit:
+            first, second = summary(), summary()
+            instagram_agent.run({**environ, "GITHUB_RUN_ID": "1"}, True, first)
+            instagram_agent.run({**environ, "GITHUB_RUN_ID": "2"}, True, second)
+        self.assertTrue(second["first_milestone_reached"])
+        self.assertEqual(first["cycles_without_confirmed_rows"], 1)
+        self.assertEqual(second["cycles_without_confirmed_rows"], 2)
+        self.assertEqual(second["stalled_collection"]["expansion"], "run")
+        self.assertEqual(second["stalled_collection"]["source_errors"], {"open_channels:network": 1})
+        self.assertTrue(region_run.call_args.kwargs["expanded"])
+        self.assertTrue(audit.call_args.kwargs["expanded"])

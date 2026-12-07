@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from checkpoint import CollectionVolume, EvidenceCache
+from checkpoint import CollectionContinuity, CollectionVolume, EvidenceCache
 from collector import SourceError
 
 
@@ -68,3 +68,21 @@ class CollectionVolumeTests(unittest.TestCase):
         state.entries["other"] = [now, 1000]
         self.assertEqual(recent.last_day(now), 129)
         self.assertEqual(state.flush.call_count, 4)
+
+class CollectionContinuityTests(unittest.TestCase):
+    def test_hourly_fallback_and_streak_use_confirmed_working_cycles(self):
+        state = checkpoint()
+        state.flush = Mock()
+        first = CollectionContinuity(state, "1", True, 100_000)
+        self.assertFalse(first.already_completed())
+        self.assertEqual(first.finish(0, None), 1)
+        backup = CollectionContinuity(state, "2", True, 100_010)
+        self.assertTrue(backup.already_completed())
+        second = CollectionContinuity(state, "3", True, 104_000)
+        self.assertEqual(second.empty_before, 1)
+        self.assertEqual(second.finish(0, {"expansion": "run"}), 2)
+        replay = CollectionContinuity(state, "3", False, 104_001)
+        self.assertEqual(replay.empty_before, 1)
+        recovered = CollectionContinuity(state, "4", False, 104_010)
+        self.assertEqual(recovered.finish(1, None), 0)
+        self.assertTrue(CollectionContinuity(state, "5", True, 104_020).already_completed())
