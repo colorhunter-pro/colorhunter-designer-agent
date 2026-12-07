@@ -17,6 +17,7 @@ from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
 from official_sites import collect_official_sites
+from site_policy import collect_policy_sites
 from professional_directory import public_url
 from regional_collection import collect_regions
 from tavily_source import discover_portfolios
@@ -429,6 +430,11 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     flush()
     if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
         collect_official_sites(
+            state, report, keep_going=keep_going, accept=accept, commit=flush,
+            approved_hosts=environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split(),
+        )
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
+        collect_policy_sites(
             state, report, keep_going=keep_going, accept=accept, commit=flush,
             approved_hosts=environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split(),
         )
