@@ -25,6 +25,7 @@ class Site:
     city: str = "Москва"
     studio: bool = True
     profession: str | None = None
+    office_url: str | None = None
 
 
 SOURCES = (
@@ -108,6 +109,46 @@ SOURCES = (
         r"\bг сочи ул невская\b",
         "Сочи",
     ),
+    Site(
+        "https://khamitovfamily.ru/",
+        r"^студия интерьеров (?P<name>[\w ]+)",
+        r"\bсанкт петербург ул малая посадская\b",
+        "Санкт-Петербург",
+        profession=r"\bопыта в дизайне интерьеров\b",
+    ),
+    Site(
+        "https://shilova.studio/",
+        r"^дизайн интерьера в москве\s*[—–-]\s*студия (?P<name>[\w-]+)",
+        r"\bсергиев посад пер пожарный\b",
+        "Сергиев Посад",
+    ),
+    Site(
+        "https://design43.ru/",
+        r"дизайн-студия\s*«(?P<name>[^»]{2,100})»",
+        r"\bадрес студии г киров ул московская\b",
+        "Киров",
+        profession=r"\bуслуги и цены дизайн интерьера\b",
+    ),
+    Site(
+        "https://www.studio-may.com/",
+        r"^студия дизайна интерьера в хабаровске\s*\|\s*(?P<name>[\w-]+)",
+        r"\bхабаровск ул московская д 9\b",
+        "Хабаровск",
+    ),
+    Site(
+        "https://www.beformstudio.com/",
+        r"(?P<name>beformstudio)\s+all rights reserved",
+        r"\bсанкт петербург галерная ул\b",
+        "Санкт-Петербург",
+        profession=r"\bмы создаем дизайн интерьера\b",
+    ),
+    Site(
+        "https://susekova.ru/",
+        r"^(?P<name>[А-ЯЁ][а-яё-]+ [А-ЯЁ][а-яё-]+)\s*[—–-]\s*официальный сайт дизайнера интерьеров",
+        r"\bнаш адрес г москва волоколамское\b",
+        studio=False,
+        office_url="https://susekova.ru/contacts/",
+    ),
 )
 TERMINAL_ERRORS = {
     "robots_denied", "invalid_robots", "source_delay_exceeds_budget",
@@ -136,13 +177,18 @@ def verify_site(collector, source, page=None):
     name = " ".join(match["name"].split())
     if not 2 <= len(name) <= 150:
         raise SourceError("name_or_specialization_unconfirmed")
-    if not re.search(source.office, page_words):
+    office_words = page_words
+    if source.office_url:
+        office_words = words(" ".join(collector.page(source.office_url).words))
+    if not re.search(source.office, office_words):
         raise SourceError("office_unconfirmed")
     record = {
         "name": name, "website": source.url, "source_url": source.url,
         "city": source.city, "_geography": "RU", "specialization": "Дизайн интерьеров",
         "verified_at": datetime.now(timezone.utc).date().isoformat(),
     }
+    if source.office_url:
+        record["source_note"] = f"{source.url} | {source.office_url}"
     if source.studio:
         record.update(company=name, _studio=True)
     return record
@@ -284,11 +330,25 @@ def collect_official_sites(state, report, *, keep_going, accept, commit, approve
     metrics = report["official_sites"] = Counter()
     now = int(time.time())
     tasks = []
-    for url, candidate in site_queue(state, approved_hosts, metrics).items():
-        if state and state.entries.get(SITE_PREFIX + url, 0) > now:
+    queue = site_queue(state, approved_hosts, metrics)
+    metrics["admitted"] = len(queue)
+    metrics["checked"] = 0
+    metrics["verified"] = 0
+    metrics["skipped_by_reason"] = Counter()
+    for url, candidate in queue.items():
+        checkpoint = state.entries.get(SITE_PREFIX + url, 0) if state else 0
+        if isinstance(checkpoint, dict):
+            retry_at = checkpoint["retry_at"]
+            reason = checkpoint["reason"]
+        else:
+            retry_at = checkpoint
+            reason = "previously_completed" if retry_at == COMPLETE else "previously_deferred"
+        if retry_at > now:
             metrics["checkpoint_skips"] += 1
+            metrics["skipped_by_reason"][reason] += 1
         else:
             tasks.append((url, *candidate))
+    metrics["ready"] = len(tasks)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         for start in range(0, len(tasks), WORKERS):
             if not keep_going():
@@ -303,14 +363,15 @@ def collect_official_sites(state, report, *, keep_going, accept, commit, approve
                     metrics[reason] += 1
                     retry = COMPLETE if reason in TERMINAL_ERRORS else now + RETRY_AFTER
                 else:
-                    if accept(record):
-                        metrics["verified"] += 1
+                    accepted = accept(record)
+                    reason = "verified" if accepted else "duplicate_or_rejected_identity"
+                    metrics[reason] += 1
                     for k, hint in hints.items():
                         if k not in saved and state and k not in state.entries:
                             saved[k] = hint
                             metrics["referrals_discovered"] += 1
                     retry = COMPLETE
-                saved[SITE_PREFIX + url] = retry
+                saved[SITE_PREFIX + url] = {"retry_at": retry, "reason": reason}
             # Only mark a batch complete once the existing writer verified it.
             commit()
             if state:
