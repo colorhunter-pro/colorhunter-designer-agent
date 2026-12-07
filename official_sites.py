@@ -1,7 +1,7 @@
 """Verify minimal professional facts on approved, first-party websites."""
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
@@ -149,6 +149,28 @@ SOURCES = (
         studio=False,
         office_url="https://susekova.ru/contacts/",
     ),
+    Site(
+        "https://design.spb.ru/",
+        r"^дизайн интерьера под ключ спб\s*[—–-]\s*студия (?P<name>дизайн спб)",
+        r"\bсанкт петербург гражданский пр\b",
+        "Санкт-Петербург",
+        office_url="https://design.spb.ru/kontakty/",
+    ),
+    Site(
+        "https://komanda-r.ru/",
+        r"строительное бюро\s*«(?P<name>[^»]{2,100})»",
+        r"\bадрес г краснодар ул пашковская\b",
+        "Краснодар",
+        profession=r"\bнаши услуги\b.*\bдизайн интерьера\b",
+        office_url="https://komanda-r.ru/contakts",
+    ),
+    Site(
+        "https://designburo.sclassic.ru/",
+        r"дизайн-бюро\s+(?P<name>S-Classic)\s+Авторские дизайн-проекты",
+        r"\bиркутск ул октябрьской революции\b",
+        "Иркутск",
+        profession=r"\bавторский дизайн проектирование реализация и полная комплектация частных интерьеров\b",
+    ),
 )
 TERMINAL_ERRORS = {
     "robots_denied", "invalid_robots", "source_delay_exceeds_budget",
@@ -285,10 +307,7 @@ def verify_structured(page, url, expected_names):
     return next(iter(records.values()))
 
 
-def site_queue(state, supplied_hosts, report):
-    queue = {source.url: (source, set()) for source in SOURCES}
-    selected = {domain(url).removeprefix("www.") for url in queue}
-    hosts = {value for value in supplied_hosts if domain("https://" + value) == value}
+def registry_hosts(state):
     leads = {}
     if state:
         for key, entry in state.entries.items():
@@ -304,6 +323,14 @@ def site_queue(state, supplied_hosts, report):
                     names = leads.setdefault(host, set())
                     if name:
                         names.add(name)
+    return leads
+
+
+def site_queue(state, supplied_hosts, report):
+    queue = {source.url: (source, set()) for source in SOURCES}
+    selected = {domain(url).removeprefix("www.") for url in queue}
+    hosts = {value for value in supplied_hosts if domain("https://" + value) == value}
+    leads = registry_hosts(state)
     report["overture_or_referral_hosts"] = len(leads)
     report["hosts_waiting_for_approval"] = sum(
         host not in hosts and host.removeprefix("www.") not in selected for host in leads
@@ -354,9 +381,10 @@ def collect_official_sites(state, report, *, keep_going, accept, commit, approve
             if not keep_going():
                 break
             batch = tasks[start:start + WORKERS]
-            futures = [pool.submit(inspect_site, *task) for task in batch]
+            futures = {pool.submit(inspect_site, *task): task[0] for task in batch}
             saved = {}
-            for (url, _, _), future in zip(batch, futures):
+            for future in as_completed(futures):
+                url = futures[future]
                 metrics["checked"] += 1
                 record, hints, reason = future.result()
                 if reason:
@@ -364,6 +392,8 @@ def collect_official_sites(state, report, *, keep_going, accept, commit, approve
                     retry = COMPLETE if reason in TERMINAL_ERRORS else now + RETRY_AFTER
                 else:
                     accepted = accept(record)
+                    if accepted:
+                        commit()
                     reason = "verified" if accepted else "duplicate_or_rejected_identity"
                     metrics[reason] += 1
                     for k, hint in hints.items():
@@ -373,6 +403,5 @@ def collect_official_sites(state, report, *, keep_going, accept, commit, approve
                     retry = COMPLETE
                 saved[SITE_PREFIX + url] = {"retry_at": retry, "reason": reason}
             # Only mark a batch complete once the existing writer verified it.
-            commit()
             if state:
                 state.put_many(saved)

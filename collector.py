@@ -50,12 +50,20 @@ class Page(HTMLParser):
         super().__init__()
         self.links = []
         self.anchors = []
+        self.licenses = []
+        self.in_head = False
         self.anchor = None
         self.words = []
         self.hidden = None
         self.structured = []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "head":
+            self.in_head = True
+        if tag == "link" and self.in_head:
+            attributes = dict(attrs)
+            if "license" in (attributes.get("rel") or "").lower().split() and attributes.get("href"):
+                self.licenses.append(attributes["href"])
         if tag in {"script", "style", "template"} and self.hidden is None:
             self.hidden = tag
             if tag == "script" and dict(attrs).get("type") == "application/ld+json":
@@ -67,6 +75,8 @@ class Page(HTMLParser):
                 self.anchor = (href, [])
 
     def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
         if tag == "a" and self.anchor:
             href, label = self.anchor
             self.anchors.append((href, " ".join(label)))
