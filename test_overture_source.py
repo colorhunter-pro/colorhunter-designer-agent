@@ -82,3 +82,21 @@ class OvertureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseCatalogTests(unittest.TestCase):
+    def test_release_from_official_catalog_only(self):
+        from overture_source import current_release
+        with patch("overture_source.read_url", return_value='''{
+            "links": [
+                {"rel":"child","href":"https://stac.overturemaps.org/2026-12-01.2/catalog.json"},
+                {"rel":"child","href":"https://stac.overturemaps.org/2026-12-01.10/catalog.json"},
+                {"rel":"child","href":"https://example.com/2099-12-01.0/catalog.json"}
+            ]
+        }'''):
+            self.assertEqual(current_release(), "2026-12-01.10")
+
+    def test_falls_back_to_known_release_when_catalog_unavailable(self):
+        from overture_source import current_release
+        with patch("overture_source.read_url", side_effect=OSError):
+            self.assertEqual(current_release(), RELEASE)

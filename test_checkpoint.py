@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from checkpoint import EvidenceCache
+from checkpoint import CollectionVolume, EvidenceCache
 from collector import SourceError
 
 
@@ -52,3 +52,19 @@ class EvidenceCacheTests(unittest.TestCase):
                 )
         self.assertEqual(len(state.entries), 1)
         self.assertTrue(next(iter(state.entries)).startswith("evidence-v2:"))
+
+
+class CollectionVolumeTests(unittest.TestCase):
+    def test_counts_only_confirmed_batches_in_rolling_window(self):
+        state = checkpoint()
+        state.flush = Mock()
+        now = 100_000
+        earlier = CollectionVolume(state, "11")
+        earlier.record(50, now - CollectionVolume.WINDOW)
+        earlier.record(49, now - CollectionVolume.WINDOW + 1)
+        recent = CollectionVolume(state, "12")
+        recent.record(50, now - 60)
+        recent.record(30, now)
+        state.entries["other"] = [now, 1000]
+        self.assertEqual(recent.last_day(now), 129)
+        self.assertEqual(state.flush.call_count, 4)

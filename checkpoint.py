@@ -43,6 +43,32 @@ class Checkpoint:
             raise SheetsError("unconfirmed_checkpoint_write")
         self.dirty.clear()
 
+class CollectionVolume:
+    """Count only scheduled batches whose writes were verified by readback."""
+
+    PREFIX = "verified-scheduled-write-v1:"
+    WINDOW = 24 * 60 * 60
+
+    def __init__(self, state, run_id):
+        self.state = state
+        self.run_id = run_id
+        self.batch = 0
+
+    def record(self, count, now):
+        self.batch += 1
+        self.state.put(f"{self.PREFIX}{self.run_id}:{self.batch}", [now, count])
+        self.state.flush()
+
+    def last_day(self, now):
+        total = 0
+        for key, value in self.state.entries.items():
+            if key.startswith(self.PREFIX):
+                timestamp, count = value
+                if now - self.WINDOW < timestamp <= now:
+                    total += count
+        return total
+
+
 class EvidenceCache:
     """Reuse exact decisions within a run and, with a checkpoint, across runs."""
 
