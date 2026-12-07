@@ -16,7 +16,7 @@ from overture_source import CANDIDATE_PREFIX, collect as collect_overture, curre
 from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
-from official_sites import collect_official_sites
+from official_sites import blocked_policy_hosts, collect_official_sites
 from site_policy import collect_policy_sites
 from professional_directory import public_url
 from regional_collection import collect_regions
@@ -308,6 +308,10 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         batch, collector, automatic = reviewed_batch(
             environ, report, tavily_audit=tavily_audit, regional=state is not None
         )
+        blockers = blocked_policy_hosts(state)
+        collector.allowed_hosts = {
+            host for host in collector.allowed_hosts if host.removeprefix("www.") not in blockers
+        }
 
     if (state and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true"
             and environ.get("INSTAGRAM_OVERTURE_RELEASE") == "auto"):

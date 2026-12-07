@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from collector import Page, SourceError
-from site_policy import audit_host, collect_policy_sites, public_address, PREFIX
+from site_policy import audit_host, collect_policy_sites, public_address, POLICY_LEGACY, POLICY_QUEUES, retry_after_timestamp
 from overture_source import CANDIDATE_PREFIX
 
 
@@ -37,8 +37,8 @@ class SitePolicyTests(unittest.TestCase):
             page("<h1>Scraping is prohibited without written consent</h1>"),
         ]
         result, record, _ = audit_host("studio.example", set())
-        self.assertEqual(result["status"], "manual_review")
-        self.assertEqual(result["reason"], "policy_restriction_or_conflict")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "automated_collection_prohibited")
         self.assertIsNone(record)
 
     @patch("site_policy.PublicCollector")
@@ -61,10 +61,40 @@ class SitePolicyTests(unittest.TestCase):
     def test_manual_review_is_checkpointed_and_skipped_next_run(self, audit):
         entries = {CANDIDATE_PREFIX + "one": {"websites": ["https://studio.example/"], "name": "Пример"}}
         state = SimpleNamespace(entries=entries, put_many=entries.update)
-        audit.return_value = ({"status": "manual_review", "reason": "no_explicit_open_license"}, None, {})
+        audit.return_value = ({"status": "manual_review", "reason": "no_explicit_open_license",
+                               "checked_at": "2026-12-07T10:00:00+00:00"}, None, {})
         accept = Mock()
         for _ in range(2):
             collect_policy_sites(state, {}, keep_going=lambda: True, accept=accept, commit=Mock())
         audit.assert_called_once()
         accept.assert_not_called()
-        self.assertEqual(entries[PREFIX + "studio.example"]["status"], "manual_review")
+        self.assertEqual(entries[POLICY_QUEUES["manual_review"] + "studio.example"]["status"], "manual_review")
+
+    @patch("site_policy.time.time", return_value=100_000)
+    @patch("site_policy.audit_host")
+    def test_defers_due_retry_and_does_not_probe_blocked_alias(self, audit, clock):
+        entries = {
+            CANDIDATE_PREFIX + "one": {"websites": ["https://studio.example/"], "name": "Пример"},
+            CANDIDATE_PREFIX + "two": {"websites": ["https://www.blocked.example/"], "name": "Второй"},
+            POLICY_LEGACY + "blocked.example": {"status": "blocked", "reason": "robots_denied",
+                                               "checked_at": "2026-12-07T09:00:00+00:00"},
+        }
+        state = SimpleNamespace(entries=entries, put_many=entries.update)
+        audit.side_effect = lambda *_: (
+            {"status": "deferred", "reason": "source_http_429", "retry_after": int(clock.return_value) + 10_000,
+             "checked_at": "2026-12-07T10:00:00+00:00"}, None, {}
+        )
+        args = dict(keep_going=lambda: True, accept=Mock(), commit=Mock())
+        collect_policy_sites(state, {}, **args)
+        collect_policy_sites(state, {}, **args)
+        audit.assert_called_once()
+        key = POLICY_QUEUES["deferred"] + "studio.example"
+        self.assertEqual(entries[key]["retry_at"], 110_000)
+        clock.return_value = 110_000
+        collect_policy_sites(state, {}, **args)
+        self.assertEqual(audit.call_count, 2)
+        self.assertEqual(entries[key]["attempts"], 2)
+
+    def test_retry_after_accepts_seconds_and_http_date(self):
+        self.assertEqual(retry_after_timestamp("900", 200), 1100)
+        self.assertEqual(retry_after_timestamp("Thu, 01 Jan 1970 01:00:00 GMT", 0), 3600)

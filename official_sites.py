@@ -175,7 +175,7 @@ SOURCES = (
 TERMINAL_ERRORS = {
     "robots_denied", "invalid_robots", "source_delay_exceeds_budget",
     "source_http_301", "source_http_302", "source_http_307", "source_http_308",
-    "source_http_401", "source_http_403", "source_http_404", "source_http_410",
+    "source_http_401", "source_http_403", "source_http_404", "source_http_410", "source_http_451",
     "source_suspended", "name_or_specialization_unconfirmed", "office_unconfirmed",
 }
 RETRY_AFTER = 7 * 86400
@@ -218,6 +218,38 @@ def verify_site(collector, source, page=None):
 
 
 SITE_PREFIX = "official-sites-v1:"
+POLICY_LEGACY = "official-policy-v1:"
+POLICY_QUEUES = {
+    "admitted": "official-policy-admitted-v2:",
+    "blocked": "official-policy-blocked-v2:",
+    "manual_review": "official-policy-review-v2:",
+    "deferred": "official-policy-deferred-v2:",
+}
+
+
+SITE_BLOCK_REASONS = {
+    "robots_denied", "source_http_401", "source_http_403", "source_http_451",
+    "access_challenge", "non_public_destination", "automated_collection_prohibited",
+}
+
+
+def blocked_policy_hosts(state):
+    if state is None:
+        return set()
+    prefixes = (POLICY_LEGACY, POLICY_QUEUES["blocked"])
+    blocked = set()
+    for key, result in state.entries.items():
+        if not isinstance(result, dict):
+            continue
+        if key.startswith(prefixes) and result.get("status") == "blocked":
+            blocked.add(key.split(":", 1)[1].removeprefix("www."))
+        elif key.startswith(SITE_PREFIX) and result.get("reason") in SITE_BLOCK_REASONS:
+            host = domain(key[len(SITE_PREFIX):])
+            if host:
+                blocked.add(host.removeprefix("www."))
+    return blocked
+
+
 REFERRAL_PREFIX = "official-referral-v1:"
 COMPLETE = 2**53 - 1
 WORKERS = 8
@@ -327,10 +359,18 @@ def registry_hosts(state):
 
 
 def site_queue(state, supplied_hosts, report):
-    queue = {source.url: (source, set()) for source in SOURCES}
+    blocked = blocked_policy_hosts(state)
+    queue = {
+        source.url: (source, set()) for source in SOURCES
+        if domain(source.url).removeprefix("www.") not in blocked
+    }
     selected = {domain(url).removeprefix("www.") for url in queue}
     hosts = {value for value in supplied_hosts if domain("https://" + value) == value}
-    leads = registry_hosts(state)
+    leads = {
+        host: names for host, names in registry_hosts(state).items()
+        if host.removeprefix("www.") not in blocked
+    }
+    report["policy_blocked_hosts"] = len(blocked)
     report["overture_or_referral_hosts"] = len(leads)
     report["hosts_waiting_for_approval"] = sum(
         host not in hosts and host.removeprefix("www.") not in selected for host in leads
