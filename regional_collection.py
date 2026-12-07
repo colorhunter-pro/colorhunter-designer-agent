@@ -65,7 +65,7 @@ class RegionalSource:
     max_pages: int | None = None
 
 
-def regional_sources(environ, state, report):
+def regional_sources(environ, state, report, *, expanded=False):
     release = environ.get("INSTAGRAM_OVERTURE_RELEASE") or RELEASE
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", release):
         raise SourceError("overture_invalid_release")
@@ -95,24 +95,25 @@ def regional_sources(environ, state, report):
     if environ.get("INSTAGRAM_ENABLE_WIKIDATA") == "true":
         yield RegionalSource(
             "wikidata", "Wikidata (CC0)", "regional-discovery-v1:wikidata", [0, ""],
-            lambda cursor: cursor[0] >= 2, get_wikidata, PREFIX + "wikidata:", as_record,
+            lambda cursor: cursor[0] >= 2, get_wikidata, PREFIX + "wikidata:", as_record, max_pages=4,
         )
     if environ.get("INSTAGRAM_ENABLE_OSM") == "true":
         yield RegionalSource(
             "openstreetmap", "© OpenStreetMap contributors (ODbL): https://www.openstreetmap.org/copyright",
             "regional-discovery-v1:openstreetmap", 0, lambda cursor: cursor >= len(REGIONS),
-            get_osm, PREFIX + "openstreetmap:", as_record, interval=10,
+            get_osm, PREFIX + "openstreetmap:", as_record, interval=10, max_pages=12,
         )
     if environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         yield RegionalSource(
             "overture", ATTRIBUTION, discovery_key(release, True), [0, ""],
             lambda cursor: cursor[0] >= len(REGIONS), get_overture, CANDIDATE_PREFIX, overture_record,
-            max_pages=12,
+            max_pages=24 if expanded else 12,
         )
 
 
-def collect_regions(environ, state, report, *, keep_going, accept, commit):
-    sources = tuple(regional_sources(environ, state, report))
+def collect_regions(environ, state, report, *, keep_going, accept, commit, expanded=False):
+    sources = tuple(regional_sources(environ, state, report, expanded=True) if expanded
+                    else regional_sources(environ, state, report))
     for source in sources:
         report[source.name] = {
             "attribution": source.attribution, "cycles": 0, "leads": 0, "new_candidates": 0,
@@ -173,7 +174,7 @@ def collect_regions(environ, state, report, *, keep_going, accept, commit):
                 continue
             process_queue(source)
 
-def collect_open_channels(state, report, *, keep_going, accept, commit):
+def collect_open_channels(state, report, *, keep_going, accept, commit, pages=2):
     """Fetch independent public sources in parallel and write through one verifier."""
     channels = report["open_channels"] = {}
 
@@ -216,7 +217,7 @@ def collect_open_channels(state, report, *, keep_going, accept, commit):
 
     state.flush()
     with ThreadPoolExecutor(max_workers=len(sources)) as pool:
-        for _ in range(2):
+        for _ in range(pages):
             if not active or not keep_going():
                 break
             jobs = {}

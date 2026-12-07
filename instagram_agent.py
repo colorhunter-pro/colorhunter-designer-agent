@@ -11,7 +11,7 @@ import time
 import urllib.error
 from urllib.parse import unquote, urlsplit
 
-from checkpoint import Checkpoint, CollectionVolume, EvidenceCache
+from checkpoint import Checkpoint, CollectionContinuity, CollectionVolume, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture, current_release
 from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
@@ -298,6 +298,9 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     if state_id and state_id == environ.get("SPREADSHEET_ID"):
         raise SheetsError("checkpoint_requires_separate_spreadsheet")
     queue_only = environ.get("INSTAGRAM_IMPORT_REVIEW_QUEUE") == "true"
+    scheduled = environ.get("GITHUB_EVENT_NAME") == "schedule"
+    run_id = environ.get("GITHUB_RUN_ID")
+    continuity = None
     if queue_only:
         if not state_id:
             raise SheetsError("manual_review_queue_requires_state_spreadsheet")
@@ -305,6 +308,12 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         collector, automatic, state = Collector(set()), {}, None
     else:
         state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
+        if (state and write and run_id and environ.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}
+                and environ.get("INSTAGRAM_ENABLE_TAVILY") != "true"):
+            continuity = CollectionContinuity(state, run_id, scheduled, int(time.time()))
+            if continuity.already_completed():
+                report["schedule_skipped"] = True
+                return
         batch, collector, automatic = reviewed_batch(
             environ, report, tavily_audit=tavily_audit, regional=state is not None
         )
@@ -319,8 +328,8 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         report["overture_release"] = environ["INSTAGRAM_OVERTURE_RELEASE"]
 
     volume = None
-    if state and write and environ.get("GITHUB_EVENT_NAME") == "schedule" and environ.get("GITHUB_RUN_ID"):
-        volume = CollectionVolume(state, environ["GITHUB_RUN_ID"])
+    if state and write and scheduled and run_id:
+        volume = CollectionVolume(state, run_id)
 
     def report_volume():
         if volume:
@@ -438,30 +447,34 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             if record.get("_open_data") and accept(record):
                 report[source]["verified"] = report[source].get("verified", 0) + 1
     flush()
-    if not queue_only and state and environ.get("INSTAGRAM_ENABLE_OPEN_CHANNELS") == "true":
-        collect_open_channels(state, report, keep_going=keep_going, accept=accept, commit=flush)
-    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
-        collect_official_sites(
-            state, report, keep_going=keep_going, accept=accept, commit=flush,
-            approved_hosts=environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split(),
-        )
-    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
-        collect_policy_sites(
-            state, report, keep_going=keep_going, accept=accept, commit=flush,
-            approved_hosts=environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split(),
-        )
-    if not queue_only and state:
+    def guarded(label, collect, *args, **kwargs):
         try:
-            collect_regions(environ, state, report, keep_going=keep_going, accept=accept, commit=flush)
-            if keep_going() and collector.allowed_hosts and "overture" in report:
-                evidence_report = {}
-                collect_overture(environ, state, collector.allowed_hosts, verify, accept, evidence_report,
-                                 keep_going=keep_going, commit=flush, discover=False)
-                report["overture"]["website_verification"] = evidence_report["overture"]
+            collect(*args, **kwargs)
         except SourceError as error:
-            report["source_errors"][str(error)] += 1
+            report["source_errors"][f"{label}:{error}"] += 1
+
+    recovery = continuity is not None and continuity.empty_before >= 2
+    approved_hosts = environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split()
+    controls = dict(keep_going=keep_going, accept=accept, commit=flush)
+    if not queue_only and state and environ.get("INSTAGRAM_ENABLE_OPEN_CHANNELS") == "true":
+        guarded("open_channels", collect_open_channels, state, report, **controls,
+                **({"pages": 4} if recovery else {}))
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
+        guarded("official_sites", collect_official_sites, state, report, **controls, approved_hosts=approved_hosts)
+    if not queue_only and state:
+        guarded("regional", collect_regions, environ, state, report, **controls,
+                **({"expanded": True} if recovery else {}))
+        if keep_going() and collector.allowed_hosts and "overture" in report:
+            evidence_report = {}
+            guarded("overture_evidence", collect_overture, environ, state, collector.allowed_hosts,
+                    verify, accept, evidence_report, **controls, discover=False)
+            if "overture" in evidence_report:
+                report["overture"]["website_verification"] = evidence_report["overture"]
     elif not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         report["overture"] = {"discovery_status": "missing_checkpoint"}
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
+        guarded("official_policy", collect_policy_sites, state, report, **controls,
+                approved_hosts=approved_hosts, **({"expanded": True} if recovery else {}))
 
     for source, candidates in automatic.items():
         metrics = report[source]
@@ -490,6 +503,39 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             if accepted:
                 metrics["verified"] = metrics.get("verified", 0) + 1
     flush()
+    if continuity:
+        diagnostics = None
+        if report["inserted"] == 0 and continuity.empty_before >= 1:
+            diagnostics = {
+                "trigger": "two_cycles_without_confirmed_rows",
+                "duplicates": report.get("duplicate", 0) + report.get("duplicate_before_write", 0),
+                "source_errors": dict(report["source_errors"]),
+                "open_channels": {
+                    name: metrics["status"] for name, metrics in report.get("open_channels", {}).items()
+                },
+                "overture": report.get("overture", {}).get("discovery_status", "disabled"),
+                "pending_domain_audits": report.get("official_site_policy", {}).get("pending_after", 0),
+                "expansion": "active" if recovery else "deferred_to_next_cycle",
+            }
+            report["stalled_collection"] = diagnostics
+            if not recovery and keep_going():
+                expanded = report["expanded_search"] = {}
+                if diagnostics["overture"] == "page_budget_reached":
+                    overture_only = {
+                        **environ, "INSTAGRAM_ENABLE_WIKIDATA": "false", "INSTAGRAM_ENABLE_OSM": "false",
+                    }
+                    guarded("expanded_regions", collect_regions, overture_only, state, expanded,
+                            **controls, expanded=True)
+                if (keep_going() and diagnostics["pending_domain_audits"]
+                        and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true"):
+                    guarded("expanded_policy", collect_policy_sites, state, expanded, **controls,
+                            approved_hosts=approved_hosts, expanded=True)
+                flush()
+                if expanded:
+                    diagnostics["expansion"] = "run"
+                    diagnostics["confirmed_after_expansion"] = report["inserted"]
+        report["expanded_search_mode"] = recovery
+        report["cycles_without_confirmed_rows"] = continuity.finish(report["inserted"], diagnostics)
     report["source_budget_exhausted"] = time.monotonic() >= deadline
     if state:
         state.flush()
@@ -543,6 +589,9 @@ def main():
         report["hourly_target_met"] = None if not args.write or confirmed is None else confirmed >= HOURLY_TARGET
         if "error" in report:
             report["outcome"] = "error"
+        elif report.get("schedule_skipped"):
+            report["outcome"] = "scheduled_hour_already_completed"
+            report["run_shortfall"] = report["hourly_shortfall"] = report["hourly_target_met"] = None
         elif report.get("source_budget_exhausted"):
             report["outcome"] = "source_budget_exhausted"
         elif args.limit is not None and report["verified"] >= args.limit:
@@ -553,7 +602,7 @@ def main():
         else:
             report["outcome"] = "available_candidates_processed"
         print(json.dumps(report, sort_keys=True))
-    return int("error" in report or bool(report["source_errors"]))
+    return int("error" in report)
 
 
 if __name__ == "__main__":

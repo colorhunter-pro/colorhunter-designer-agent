@@ -69,6 +69,34 @@ class CollectionVolume:
         return total
 
 
+class CollectionContinuity:
+    """Track complete working cycles separately from candidate and dry runs."""
+
+    KEY = "collector-continuity-v1"
+
+    def __init__(self, state, run_id, scheduled, now):
+        self.state = state
+        self.run_id = run_id
+        self.scheduled = scheduled
+        self.hour = now // 3600
+        self.previous = state.entries.get(self.KEY, {})
+        same_run = self.previous.get("run_id") == run_id
+        self.empty_before = self.previous.get("empty_before" if same_run else "empty_streak", 0)
+
+    def already_completed(self):
+        return self.scheduled and self.previous.get("scheduled_hour") == self.hour
+
+    def finish(self, confirmed, diagnostics):
+        empty_streak = self.empty_before + 1 if confirmed == 0 else 0
+        self.state.put(self.KEY, {
+            "run_id": self.run_id, "empty_before": self.empty_before, "empty_streak": empty_streak,
+            "scheduled_hour": self.hour if self.scheduled else self.previous.get("scheduled_hour"),
+            "confirmed": confirmed, "diagnostics": diagnostics,
+        })
+        self.state.flush()
+        return empty_streak
+
+
 class EvidenceCache:
     """Reuse exact decisions within a run and, with a checkpoint, across runs."""
 

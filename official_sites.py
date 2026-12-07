@@ -184,7 +184,7 @@ TERMINAL_ERRORS = {
     "robots_denied", "invalid_robots", "source_delay_exceeds_budget",
     "source_http_301", "source_http_302", "source_http_307", "source_http_308",
     "source_http_401", "source_http_403", "source_http_404", "source_http_410", "source_http_451",
-    "source_suspended", "name_or_specialization_unconfirmed", "office_unconfirmed",
+    "source_suspended", "name_or_specialization_unconfirmed", "office_unconfirmed", "invalid_official_page",
 }
 RETRY_AFTER = 7 * 86400
 
@@ -399,6 +399,8 @@ def inspect_site(url, source, expected_names):
         return record, referrals(page, url), None
     except SourceError as error:
         return None, {}, str(error)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None, {}, "invalid_official_page"
 
 
 def collect_official_sites(state, report, *, keep_going, accept, commit, approved_hosts=()):
