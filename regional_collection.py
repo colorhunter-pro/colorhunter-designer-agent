@@ -1,5 +1,6 @@
 """Resumable, round-robin collection from three public regional sources."""
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import re
 import time
@@ -171,3 +172,79 @@ def collect_regions(environ, state, report, *, keep_going, accept, commit):
                 pending.remove(source.name)
                 continue
             process_queue(source)
+
+def collect_open_channels(state, report, *, keep_going, accept, commit):
+    """Fetch independent public sources in parallel and write through one verifier."""
+    channels = report["open_channels"] = {}
+
+    def fetch_osm(cursor):
+        records, page = discover_studios(
+            include_candidates=True, public_directory=True, region_index=cursor, named=True,
+        )
+        return records, page["studio_leads"], cursor + 1
+
+    def fetch_wikidata(cursor):
+        records, page, after = discover_page(*cursor, studios=True)
+        return records, page["bindings"], after
+
+    sources = {
+        "osm_named_practices": (fetch_osm, 0, lambda cursor: cursor >= len(REGIONS)),
+        "wikidata_studios": (fetch_wikidata, [0, ""], lambda cursor: cursor[0] >= 2),
+    }
+    active = {}
+    next_osm_request = 0
+    week = int(time.time() // (7 * 86400))
+    for name, (fetch, initial, exhausted) in sources.items():
+        key = f"open-channel-discovery-v1:{name}"
+        marker = f"open-channel-rescan-v1:{name}"
+        cursor = state.entries.get(key, initial)
+        if exhausted(cursor) and state.entries.get(marker) != week:
+            state.put(key, initial)
+            state.put(marker, week)
+        channels[name] = {
+            "status": "active", "pages": 0, "leads": 0, "new_candidates": 0,
+            "qualified": 0, "verified": 0, "inserted": 0, "queued": 0,
+        }
+        active[name] = (fetch, key, initial, exhausted)
+
+    def publish(name):
+        def accept_source(record):
+            return accept({**record, "_channel": name})
+
+        drain(state, name, PREFIX + name + ":", lambda record: record,
+              accept_source, commit, keep_going, channels[name])
+
+    state.flush()
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        for _ in range(2):
+            if not active or not keep_going():
+                break
+            jobs = {}
+            for name, (fetch, key, initial, exhausted) in active.items():
+                publish(name)
+                cursor = state.entries.get(key, initial)
+                if exhausted(cursor):
+                    channels[name]["status"] = "exhausted"
+                elif keep_going():
+                    if name == "osm_named_practices":
+                        time.sleep(max(0, next_osm_request - time.monotonic()))
+                        if not keep_going():
+                            continue
+                        next_osm_request = time.monotonic() + 10
+                    jobs[pool.submit(fetch, cursor)] = (name, key)
+            for future in as_completed(jobs):
+                name, key = jobs[future]
+                stats = channels[name]
+                try:
+                    records, leads, after = future.result()
+                except SourceError as error:
+                    stats["status"] = str(error)
+                    active.pop(name)
+                    continue
+                stats["pages"] += 1
+                stats["leads"] += leads
+                stats["new_candidates"] += store_page(state, name, records, key, after)
+                publish(name)
+            active = {name: config for name, config in active.items() if channels[name]["status"] == "active"}
+    if next_osm_request and keep_going():
+        time.sleep(max(0, next_osm_request - time.monotonic()))

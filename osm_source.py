@@ -2,14 +2,16 @@
 from datetime import datetime, timezone
 import http.client
 import json
+import re
 import time
 import urllib.error
 from urllib.parse import urlencode
 
-from geography import locality, russian_address
+from geography import PROFESSION, locality, russian_address
+from identity import key
 from collector import SourceError, read_url
 from wikidata_source import USER_AGENT
-from search_geography import LEGACY, REGIONS
+from search_geography import LEGACY, MILLION_CITIES, REGIONS
 from urllib.parse import urlsplit
 
 ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
@@ -32,7 +34,21 @@ def request_overpass(query, endpoint):
                 raise SourceError(f"osm_http_{error.code}") from error
 
 
-def discover_studios(*, include_candidates=False, public_directory=False, region_index=None):
+def named_practice(studio):
+    from professional_directory import GENERIC, NON_PRACTICE
+
+    name = studio.get("name")
+    # Require a name with an interior-design service and a distinct practice name.
+    # A shop, school, or a generic map label cannot establish a practice.
+    if not isinstance(name, str) or studio.get("shop") or NON_PRACTICE.search(name):
+        return False
+    phrase = PROFESSION.search(name)
+    return bool(phrase and key(name) not in GENERIC
+                and re.search(r"[a-zа-яё]{2,}", key(name[:phrase.start()] + " " + name[phrase.end():]), re.I)
+                and any(studio.get(tag) for tag in ("office", "craft", "website", "contact:website")))
+
+
+def discover_studios(*, include_candidates=False, public_directory=False, region_index=None, named=False):
     day = datetime.now(timezone.utc).date().toordinal()
     region = REGIONS[region_index] if region_index is not None else LEGACY[day % len(LEGACY)]
     endpoint = ASIA_ENDPOINT if region[1] >= 60 else ENDPOINT
@@ -44,6 +60,15 @@ def discover_studios(*, include_candidates=False, public_directory=False, region
         f'[out:json][timeout:10];{country}(nwr["office"="interior_design"]({bbox}){scope};'
         f'nwr["craft"="interior_design"]({bbox}){scope};);{output}'
     )
+    if named:
+        pattern = "[Дд]изайн(а|ер|еры)? интерьер|[Ii]nterior [Dd]esign"
+        if region_index is not None and region_index < len(MILLION_CITIES):
+            selectors = f'nwr["name"~"{pattern}"]({bbox}){scope};'
+        else:
+            selectors = "".join(
+                f'nwr["{tag}"]["name"~"{pattern}"]({bbox}){scope};' for tag in ("office", "craft")
+            )
+        query = f'[out:json][timeout:10];{country}({selectors});out tags;'
     try:
         payload = request_overpass(query, endpoint)
         data = json.loads(payload)
@@ -61,9 +86,10 @@ def discover_studios(*, include_candidates=False, public_directory=False, region
         for item, studio in zip(data["elements"], studios):
             if public_directory:
                 name, kind, object_id = studio.get("name"), item.get("type"), item.get("id")
+                tagged = any(studio.get(tag) == "interior_design" for tag in ("office", "craft"))
                 if (isinstance(name, str) and name.strip() and kind in {"node", "way", "relation"}
                         and type(object_id) is int and object_id > 0
-                        and any(studio.get(tag) == "interior_design" for tag in ("office", "craft"))):
+                        and (named_practice(studio) and not tagged if named else tagged)):
                     url = f"https://www.openstreetmap.org/{kind}/{object_id}"
                     record = {
                         "name": name.strip(), "company": name.strip(), "source_url": url,
@@ -73,6 +99,9 @@ def discover_studios(*, include_candidates=False, public_directory=False, region
                     }
                     country_tag = studio.get("addr:country")
                     city = (
+                        russian_address(country_tag, studio.get("addr:city")) if country_tag
+                        else locality(studio.get("addr:city") or studio.get("is_in:city"))
+                    ) if named else (
                         russian_address(country_tag, studio.get("addr:city"), studio.get("addr:region"))
                         if country_tag else locality(studio.get("addr:city")) or locality(studio.get("addr:region"))
                     )

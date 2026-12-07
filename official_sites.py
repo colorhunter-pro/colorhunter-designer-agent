@@ -171,6 +171,14 @@ SOURCES = (
         "Иркутск",
         profession=r"\bавторский дизайн проектирование реализация и полная комплектация частных интерьеров\b",
     ),
+    Site(
+        "https://cartelledesign.com/",
+        r"^главная\s*\|\s*(?P<name>Cartelle Design)",
+        r"\bсанкт петербург наб обводного канала\b",
+        "Санкт-Петербург",
+        profession=r"\bстудия дизайна интерьера\b",
+        office_url="https://cartelledesign.com/contacts",
+    ),
 )
 TERMINAL_ERRORS = {
     "robots_denied", "invalid_robots", "source_delay_exceeds_budget",
@@ -431,7 +439,7 @@ def collect_official_sites(state, report, *, keep_going, accept, commit, approve
                     metrics[reason] += 1
                     retry = COMPLETE if reason in TERMINAL_ERRORS else now + RETRY_AFTER
                 else:
-                    accepted = accept(record)
+                    accepted = accept({**record, "_channel": "official_portfolios"})
                     if accepted:
                         commit()
                     reason = "verified" if accepted else "duplicate_or_rejected_identity"

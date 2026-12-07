@@ -35,3 +35,13 @@ class OverpassTests(unittest.TestCase):
                             discover_studios()
                 request.assert_called_once()
                 wait.assert_not_called()
+
+
+class NamedPracticeTests(unittest.TestCase):
+    def test_requires_named_interior_design_practice(self):
+        from osm_source import named_practice
+
+        self.assertTrue(named_practice({"name": "Маяк — дизайн интерьеров", "office": "design"}))
+        self.assertFalse(named_practice({"name": "Дизайн интерьеров", "office": "design"}))
+        self.assertFalse(named_practice({"name": "Маяк — дизайн интерьеров", "shop": "furniture"}))
+        self.assertFalse(named_practice({"name": "Маяк — архитектурное бюро", "office": "architect"}))

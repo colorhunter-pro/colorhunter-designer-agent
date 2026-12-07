@@ -19,7 +19,7 @@ from main import normalize_profile
 from official_sites import blocked_policy_hosts, collect_official_sites
 from site_policy import collect_policy_sites
 from professional_directory import public_url
-from regional_collection import collect_regions
+from regional_collection import collect_open_channels, collect_regions
 from tavily_source import discover_portfolios
 from wikidata_source import discover
 from osm_source import discover_studios
@@ -358,6 +358,12 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             report["write_status"] = "unconfirmed"
             confirmed = sheets.append_and_verify(rows)
             report["inserted"] += confirmed
+            for record in fresh:
+                if channel := record.get("_channel"):
+                    by_channel = report.setdefault("confirmed_by_channel", Counter())
+                    by_channel[channel] += 1
+                    if channel in report.get("open_channels", {}):
+                        report["open_channels"][channel]["inserted"] += 1
             report["write_status"] = "verified"
             if volume:
                 volume.record(confirmed, int(time.time()))
@@ -432,6 +438,8 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             if record.get("_open_data") and accept(record):
                 report[source]["verified"] = report[source].get("verified", 0) + 1
     flush()
+    if not queue_only and state and environ.get("INSTAGRAM_ENABLE_OPEN_CHANNELS") == "true":
+        collect_open_channels(state, report, keep_going=keep_going, accept=accept, commit=flush)
     if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
         collect_official_sites(
             state, report, keep_going=keep_going, accept=accept, commit=flush,
