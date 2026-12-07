@@ -16,6 +16,7 @@ from overture_source import CANDIDATE_PREFIX, collect as collect_overture, curre
 from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
+from official_sites import collect_official_sites
 from professional_directory import public_url
 from regional_collection import collect_regions
 from tavily_source import discover_portfolios
@@ -426,6 +427,8 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             if record.get("_open_data") and accept(record):
                 report[source]["verified"] = report[source].get("verified", 0) + 1
     flush()
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
+        collect_official_sites(state, report, keep_going=keep_going, accept=accept, commit=flush)
     if not queue_only and state:
         try:
             collect_regions(environ, state, report, keep_going=keep_going, accept=accept, commit=flush)
