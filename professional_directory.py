@@ -43,6 +43,8 @@ def public_url(value):
 
 def overture_record(lead):
     """Use the licensed place record as evidence of a named professional practice."""
+    if lead.get("discovery_only"):
+        return None
     name = lead.get("name")
     if not isinstance(name, str) or not key(name) or len(name) > 200:
         return None

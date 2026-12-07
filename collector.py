@@ -37,13 +37,20 @@ def read_url(url, headers, max_body=MAX_BODY, content_type=None):
         body = response.read(max_body + 1)
         if len(body) > max_body:
             raise SourceError("response_too_large")
-        return body.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+        charset = response.headers.get_content_charset()
+        if not charset and content_type == "text/html":
+            declaration = re.search(rb"<meta\b[^>]*\bcharset\s*=\s*[\x22\x27]?([a-z0-9_-]+)", body[:4096], re.I)
+            if declaration:
+                charset = declaration[1].decode("ascii")
+        return body.decode(charset or "utf-8", errors="replace")
 
 
 class Page(HTMLParser):
     def __init__(self):
         super().__init__()
         self.links = []
+        self.anchors = []
+        self.anchor = None
         self.words = []
         self.hidden = None
         self.structured = []
@@ -57,14 +64,21 @@ class Page(HTMLParser):
             href = dict(attrs).get("href")
             if href:
                 self.links.append(href)
+                self.anchor = (href, [])
 
     def handle_endtag(self, tag):
+        if tag == "a" and self.anchor:
+            href, label = self.anchor
+            self.anchors.append((href, " ".join(label)))
+            self.anchor = None
         if tag == self.hidden or (tag == "script" and self.hidden == "jsonld"):
             self.hidden = None
 
     def handle_data(self, data):
         if self.hidden is None:
             self.words.append(data)
+            if self.anchor:
+                self.anchor[1].append(data)
         elif self.hidden == "jsonld":
             self.structured.append(data)
 
