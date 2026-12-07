@@ -109,6 +109,36 @@ def prepare_public(bindings):
 REGIONAL_PAGE = 100
 
 
+PRACTICE_DESCRIPTION = re.compile(
+    r"студи[яию] дизайна интерьер|interior design (?:studio|firm|bureau)", re.I
+)
+
+
+def confirmed_studio_ids(records):
+    """Check organization descriptions and types through the bounded entity API."""
+    allowed = set()
+    ids = [record["_source_id"].split(":", 1)[1] for record in records]
+    for offset in range(0, len(ids), 50):
+        group = ids[offset:offset + 50]
+        query = urlencode({
+            "action": "wbgetentities", "ids": "|".join(group), "languages": "ru|en",
+            "props": "claims|descriptions", "format": "json",
+        })
+        payload = read_url("https://www.wikidata.org/w/api.php?" + query,
+                           {"User-Agent": USER_AGENT, "Accept": "application/json"})
+        entities = json.loads(payload)["entities"]
+        for item, entity in entities.items():
+            types = entity.get("claims", {}).get("P31", ())
+            descriptions = entity.get("descriptions", {}).values()
+            if any(
+                claim.get("rank") != "deprecated"
+                and claim.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id") == "Q4387609"
+                for claim in types
+            ) or any(PRACTICE_DESCRIPTION.search(label["value"]) for label in descriptions):
+                allowed.add(item)
+    return allowed
+
+
 def discover_page(phase, after, *, studios=False):
     """Page by item URI through metro work locations, then the national result."""
     if phase not in (0, 1) or after and not re.fullmatch(r"https?://www\.wikidata\.org/entity/Q[1-9]\d*", after):
@@ -132,11 +162,7 @@ def discover_page(phase, after, *, studios=False):
         classification = """
             ?person wdt:P101 wd:Q179232; wdt:P31/wdt:P279* wd:Q43229.
             FILTER NOT EXISTS { ?person wdt:P576 ?closed. }
-            FILTER(EXISTS { ?person wdt:P31 wd:Q4387609. } || EXISTS {
-                ?person schema:description ?description.
-                FILTER(LANG(?description) IN ("ru", "en"))
-                FILTER(REGEX(STR(?description), "студи[яию] дизайна интерьер|interior design (studio|firm|bureau)", "i"))
-            })
+
         """
     query = f"""
         SELECT ?person (SAMPLE(?label) AS ?name) (SAMPLE(?site) AS ?website) (SAMPLE(?locationLabel) AS ?cityLabel) WHERE {{
@@ -155,6 +181,9 @@ def discover_page(phase, after, *, studios=False):
         bindings = json.loads(payload)["results"]["bindings"]
         records, metrics = prepare_public(bindings)
         if studios:
+            confirmed = confirmed_studio_ids(records)
+            records = [record for record in records if record["_source_id"].split(":", 1)[1] in confirmed]
+            metrics["candidates"] = len(records)
             for record in records:
                 record.update(company=record["name"], _studio=True)
         if len(bindings) < REGIONAL_PAGE:
