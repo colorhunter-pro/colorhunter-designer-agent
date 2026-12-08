@@ -84,7 +84,7 @@ class TavilyTests(unittest.TestCase):
                 self.assertIn("Instagram", query)
 
     def test_city_leads_reserve_hour_and_queue_hosts_for_policy_review(self):
-        from tavily_source import CITY_SEARCH_MARKER, collect_city_leads
+        from tavily_source import CITY_CURSOR, CITY_SEARCH_MARKER, collect_city_leads
 
         class State:
             def __init__(self):
@@ -116,3 +116,15 @@ class TavilyTests(unittest.TestCase):
         self.assertEqual(state.entries[CITY_SEARCH_MARKER], 0)
         self.assertEqual(report["new_domains"], 1)
         self.assertIn("official-referral-v1:studio.example.com", state.entries)
+        self.assertEqual(state.entries[CITY_CURSOR], 1)
+        with patch("tavily_source.request", side_effect=[{"account": account}, result]) as call:
+            collect_city_leads({"TAVILY_API_KEY": "test-key"}, state, {}, hour=2)
+        self.assertIn("дизайнер интерьера Саратов", call.call_args.args[2]["query"])
+        self.assertEqual(state.entries[CITY_CURSOR], 2)
+
+    def test_nationwide_rotation_distinguishes_cities_with_same_name(self):
+        from tavily_source import CITY_ROTATION
+
+        self.assertEqual(len(CITY_ROTATION), 1126)
+        self.assertEqual(len({query_city for _, query_city in CITY_ROTATION}), len(CITY_ROTATION))
+        self.assertEqual(sum(name == "Киров" and query != name for name, query in CITY_ROTATION), 2)

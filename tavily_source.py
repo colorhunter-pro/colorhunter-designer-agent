@@ -1,6 +1,8 @@
 """Find external evidence pages with one free Tavily search."""
+from collections import Counter
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
 import urllib.error
 import urllib.request
@@ -174,7 +176,15 @@ CITY_QUERIES = (
     "дизайнеры интерьера {city} участники выставки конкурса регионального союза",
     "студии дизайна интерьера {city} официальный сайт",
 )
-CITY_ROTATION = ("Пенза", "Саратов", "Оренбург", "Уфа") + CITIES
+def nationwide_city_rotation():
+    rows = [line.split("\t") for line in
+            (Path(__file__).with_name("data") / "city-search-order.tsv").read_text(encoding="utf-8").splitlines()]
+    names = Counter(city for city, _ in rows)
+    return tuple((city, f"{city} {region}" if names[city] > 1 else city) for city, region in rows)
+
+
+CITY_ROTATION = nationwide_city_rotation()
+CITY_CURSOR = "tavily-city-cursor-v1"
 CITY_SEARCH_MARKER = "tavily-city-search-v1"
 
 
@@ -187,8 +197,10 @@ def collect_city_leads(environ, state, report, *, hour=None):
         report["status"] = "already_attempted"
         return
     token = check_scheduled_quota(environ, report)
-    city = CITY_ROTATION[hour % len(CITY_ROTATION)]
-    query = CITY_QUERIES[(hour // len(CITY_ROTATION)) % len(CITY_QUERIES)].format(city=city)
+    cursor = state.entries.get(CITY_CURSOR, 0)
+    cycle, position = divmod(cursor, len(CITY_ROTATION))
+    city, location = CITY_ROTATION[position]
+    query = CITY_QUERIES[cycle % len(CITY_QUERIES)].format(city=location)
     # Reserve the hour before spending the credit. Timeouts never repeat a charge.
     state.put(CITY_SEARCH_MARKER, hour)
     state.flush()
@@ -214,8 +226,9 @@ def collect_city_leads(environ, state, report, *, hour=None):
                                   "discovered_hour": hour}
         except ValueError:
             continue
-    state.put_many(additions)
-    report.update(status="queued_for_policy_review", results=len(rows), new_domains=len(additions), reported_credits=1)
+    state.put_many({**additions, CITY_CURSOR: cursor + 1})
+    report.update(status="queued_for_policy_review", results=len(rows), new_domains=len(additions),
+                  reported_credits=1, city_position=position + 1, total_cities=len(CITY_ROTATION))
 
 
 if __name__ == "__main__":
