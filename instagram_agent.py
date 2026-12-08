@@ -11,6 +11,7 @@ import time
 import urllib.error
 from urllib.parse import unquote, urlsplit
 
+from awards_source import collect_awards
 from candidate_import import MEDIA_TYPES, load_candidate_file, parse_candidates
 from checkpoint import Checkpoint, CollectionContinuity, CollectionVolume, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture, current_release
@@ -335,6 +336,9 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates
         batch, collector, automatic = reviewed_batch(
             environ, report, tavily_audit=tavily_audit, regional=state is not None
         )
+        if state and write and environ.get("INSTAGRAM_ENABLE_APPROVED_QUEUE") == "true":
+            batch.extend(load_sheet_review_queue(state_id, sheets.token))
+            report["reviewed_queue"] = len(batch)
         blockers = blocked_policy_hosts(state)
         collector.allowed_hosts = {
             host for host in collector.allowed_hosts if host.removeprefix("www.") not in blockers
@@ -475,9 +479,11 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates
     recovery = continuity is not None and continuity.empty_before >= 2
     approved_hosts = environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split()
     controls = dict(keep_going=keep_going, accept=accept, commit=flush)
-    if not queue_only and scheduled and write and state and environ.get("INSTAGRAM_ENABLE_TAVILY_CITIES") == "true":
+    if not queue_only and write and state and environ.get("INSTAGRAM_ENABLE_TAVILY_CITIES") == "true":
         metrics = report["tavily_city_search"] = {}
         guarded("tavily_city_search", collect_city_leads, environ, state, metrics)
+    if not queue_only and state and environ.get("INSTAGRAM_ENABLE_ADD_AWARDS") == "true":
+        guarded("add_awards", collect_awards, state, report, **controls)
     if not queue_only and (catalogs := environ.get("INSTAGRAM_CATALOG_FEEDS")):
         if state:
             guarded("city_catalogs", collect_city_catalogs, catalogs, state, report, **controls)
@@ -486,6 +492,9 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates
     if not queue_only and state and environ.get("INSTAGRAM_ENABLE_OPEN_CHANNELS") == "true":
         guarded("open_channels", collect_open_channels, state, report, **controls,
                 **({"pages": 4} if recovery else {}))
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
+        guarded("official_policy", collect_policy_sites, state, report, **controls,
+                approved_hosts=approved_hosts, **({"expanded": True} if recovery else {}))
     if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
         guarded("official_sites", collect_official_sites, state, report, **controls, approved_hosts=approved_hosts)
     if not queue_only and state:
@@ -499,9 +508,7 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates
                 report["overture"]["website_verification"] = evidence_report["overture"]
     elif not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         report["overture"] = {"discovery_status": "missing_checkpoint"}
-    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
-        guarded("official_policy", collect_policy_sites, state, report, **controls,
-                approved_hosts=approved_hosts, **({"expanded": True} if recovery else {}))
+
 
     for source, candidates in automatic.items():
         metrics = report[source]

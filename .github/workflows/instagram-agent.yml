@@ -84,8 +84,10 @@ jobs:
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
           INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}
           INSTAGRAM_REVIEWED_FEED_MEDIA_TYPE: ${{ vars.INSTAGRAM_REVIEWED_FEED_MEDIA_TYPE }}
-          INSTAGRAM_ENABLE_TAVILY_CITIES: ${{ vars.INSTAGRAM_ENABLE_TAVILY_CITIES }}
-          TAVILY_API_KEY: ${{ github.event_name == 'schedule' && vars.INSTAGRAM_ENABLE_TAVILY_CITIES == 'true' && secrets.TAVILY_API_KEY || '' }}
+          INSTAGRAM_ENABLE_APPROVED_QUEUE: ${{ vars.INSTAGRAM_ENABLE_APPROVED_QUEUE != 'false' && 'true' || 'false' }}
+          INSTAGRAM_ENABLE_ADD_AWARDS: ${{ vars.INSTAGRAM_ENABLE_ADD_AWARDS != 'false' && 'true' || 'false' }}
+          INSTAGRAM_ENABLE_TAVILY_CITIES: ${{ vars.INSTAGRAM_ENABLE_TAVILY_CITIES != 'false' && 'true' || 'false' }}
+          TAVILY_API_KEY: ${{ env.WRITE == 'true' && inputs.import_review_queue != true && vars.INSTAGRAM_ENABLE_TAVILY_CITIES != 'false' && secrets.TAVILY_API_KEY || '' }}
           INSTAGRAM_REVIEWED_FEED_TOKEN: ${{ secrets.INSTAGRAM_REVIEWED_FEED_TOKEN }}
         shell: bash
         run: |
