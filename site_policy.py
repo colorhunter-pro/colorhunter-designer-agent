@@ -15,7 +15,8 @@ from urllib.parse import urljoin, urlsplit
 
 from collector import AGENT, Collector, SourceError, words
 from official_sites import (
-    POLICY_LEGACY, POLICY_QUEUES, SITE_BLOCK_REASONS, SOURCES, WORKERS, blocked_policy_hosts, domain,
+    POLICY_LEGACY, POLICY_QUEUES, REFERRAL_PREFIX, SITE_BLOCK_REASONS, SOURCES, WORKERS,
+    blocked_policy_hosts, domain,
     referrals, registry_hosts, verify_structured,
 )
 
@@ -287,6 +288,8 @@ def collect_policy_sites(state, report, *, keep_going, accept, commit, approved_
                 stats["cooldown"] += 1
     # Reserve most of each run for fresh domains while continuing due retries.
     due.sort(key=lambda task: task[2]["retry_at"])
+    # Check today's search leads before a large historical discovery backlog.
+    fresh.sort(key=lambda task: -state.entries.get(REFERRAL_PREFIX + task[0], {}).get("discovered_hour", 0))
     retry_slots = domain_budget if not fresh else domain_budget // 4
     pending = due[:retry_slots] + fresh[:domain_budget - min(len(due), retry_slots)]
     stats["pending_before"] = len(fresh) + len(due)

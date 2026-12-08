@@ -210,7 +210,8 @@ def collect_city_leads(environ, state, report, *, hour=None):
                 continue
             key = REFERRAL_PREFIX + host
             if key not in state.entries:
-                additions[key] = {"website": f"https://{host}/", "referrer": "Tavily Search"}
+                additions[key] = {"website": f"https://{host}/", "referrer": "Tavily Search",
+                                  "discovered_hour": hour}
         except ValueError:
             continue
     state.put_many(additions)

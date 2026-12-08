@@ -196,12 +196,14 @@ def load_sheet_review_queue(state_id, token):
         if row[0] != "Подтверждена":
             continue
         padded = row + [""] * (len(REVIEW_QUEUE_HEADERS) - len(row))
-        _, name, company, profile, source, verified_at, source_type, _, _ = padded[:9]
+        _, name, company, profile, source, verified_at, source_type, _, note = padded[:9]
         candidate = {
             "reviewed": True, "verification": "manual_external", "name": name,
             "company": company, "instagram_url": profile, "source_url": source,
             "verified_at": verified_at, "source_type": source_type,
         }
+        if isinstance(note, str) and note.startswith("Регион: "):
+            candidate["region"] = note.removeprefix("Регион: ").partition(" | ")[0].strip()
         for label, field in (("Страна", "country"), ("Город или регион", "city"), ("Специализация", "specialization")):
             if label in rows[0]:
                 idx = rows[0].index(label)
