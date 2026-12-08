@@ -355,7 +355,9 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates
 
     def report_volume():
         if volume:
-            report["confirmed_scheduled_24h"] = volume.last_day(int(time.time()))
+            now = int(time.time())
+            report["confirmed_scheduled_60m"] = volume.last_hour(now)
+            report["confirmed_scheduled_24h"] = volume.last_day(now)
             report["daily_shortfall"] = max(0, DAILY_TARGET - report["confirmed_scheduled_24h"])
             report["daily_target_met"] = report["daily_shortfall"] == 0
 

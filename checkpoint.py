@@ -59,12 +59,18 @@ class CollectionVolume:
         self.state.put(f"{self.PREFIX}{self.run_id}:{self.batch}", [now, count])
         self.state.flush()
 
+    def last_hour(self, now):
+        return self._count_since(now, 3600)
+
     def last_day(self, now):
+        return self._count_since(now, self.WINDOW)
+
+    def _count_since(self, now, seconds):
         total = 0
         for key, value in self.state.entries.items():
             if key.startswith(self.PREFIX):
                 timestamp, count = value
-                if now - self.WINDOW < timestamp <= now:
+                if now - seconds < timestamp <= now:
                     total += count
         return total
 
