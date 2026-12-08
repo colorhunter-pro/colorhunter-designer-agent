@@ -56,6 +56,7 @@ class Page(HTMLParser):
         self.words = []
         self.hidden = None
         self.structured = []
+        self.next_links = []
 
     def handle_starttag(self, tag, attrs):
         if tag == "head":
@@ -68,6 +69,10 @@ class Page(HTMLParser):
             self.hidden = tag
             if tag == "script" and dict(attrs).get("type") == "application/ld+json":
                 self.hidden = "jsonld"
+        if tag in {"a", "link"} and self.hidden is None:
+            attributes = dict(attrs)
+            if "next" in (attributes.get("rel") or "").lower().split() and attributes.get("href"):
+                self.next_links.append(attributes["href"])
         if tag == "a" and self.hidden is None:
             href = dict(attrs).get("href")
             if href:

@@ -120,7 +120,7 @@ class SheetsTests(unittest.TestCase):
             response([self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]]),
             response([["@EXAMPLE_DESIGNER"], [PROFILE]],
                      [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']]),
-            response([], [], []),
+            response([], [], [], []),
         ]) as request:
             target, all_profiles = self.sheets.snapshot()
         self.assertEqual(target, {PROFILE})

@@ -13,6 +13,8 @@ from urllib.parse import unquote, urlsplit
 
 from checkpoint import Checkpoint, CollectionContinuity, CollectionVolume, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture, current_release
+from city_catalogs import collect_city_catalogs
+from identity import DUPLICATES
 from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
@@ -218,7 +220,7 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
             report["invalid"] += 1
             continue
         match = seen.match(candidate)
-        if match in {"duplicate_instagram", "duplicate_name"}:
+        if match in DUPLICATES:
             report["duplicate"] += 1
             report["identity_checks"][match] += 1
             continue
@@ -237,16 +239,16 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
             continue
         if on_manual_review and "verified_at" in candidate:
             on_manual_review(raw.get("overture_place_id"), verified)
+        verified = {**verified, **enrich_contacts(verified)}
         match = seen.match(verified)
-        if match == "duplicate_name":
+        if match in DUPLICATES:
             report["duplicate"] += 1
             report["identity_checks"][match] += 1
             continue
         if match == "studio_match":
             report["identity_checks"][match] += 1
         records.append(verified)
-        seen.add(verified["name"], verified.get("company"), verified.get("instagram_url"),
-                 website=verified.get("website"))
+        seen.add_record(verified)
         if on_verified:
             on_verified(verified)
     return records
@@ -310,7 +312,7 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
         if (state and write and run_id and environ.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}
                 and environ.get("INSTAGRAM_ENABLE_TAVILY") != "true"):
-            continuity = CollectionContinuity(state, run_id, scheduled, int(time.time()))
+            continuity = CollectionContinuity(state, run_id, scheduled, int(time.time()), HOURLY_TARGET)
             if continuity.already_completed():
                 report["schedule_skipped"] = True
                 return
@@ -356,10 +358,11 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             state.flush()
         target_profiles, live_index = sheets.snapshot()
         target_count = live_index.target_count if live_index.target_count is not None else len(target_profiles)
-        fresh = [
-            record for record in pending
-            if live_index.match(record) not in {"duplicate_instagram", "duplicate_name"}
-        ]
+        fresh = []
+        for record in pending:
+            if live_index.match(record) not in DUPLICATES:
+                fresh.append(record)
+                live_index.add_record(record)
         report["duplicate_before_write"] = report.get("duplicate_before_write", 0) + len(pending) - len(fresh)
         rows = [enrich_contacts(record) for record in fresh]
         if rows:
@@ -408,15 +411,15 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     def accept(record):
         if not qualify(record):
             return False
+        record = {**record, **enrich_contacts(record)}
         match = existing.match(record)
-        if match in {"duplicate_instagram", "duplicate_name"}:
+        if match in DUPLICATES:
             report["duplicate"] += 1
             report["identity_checks"][match] += 1
             return False
         if match == "studio_match":
             report["identity_checks"][match] += 1
-        existing.add(record["name"], record.get("company"), record.get("instagram_url"),
-                     website=record.get("website"), source_id=record.get("_source_id"))
+        existing.add_record(record)
         on_verified(record)
         return True
 
@@ -456,6 +459,11 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     recovery = continuity is not None and continuity.empty_before >= 2
     approved_hosts = environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split()
     controls = dict(keep_going=keep_going, accept=accept, commit=flush)
+    if not queue_only and (catalogs := environ.get("INSTAGRAM_CATALOG_FEEDS")):
+        if state:
+            guarded("city_catalogs", collect_city_catalogs, catalogs, state, report, **controls)
+        else:
+            report["source_errors"]["city_catalogs:missing_checkpoint"] += 1
     if not queue_only and state and environ.get("INSTAGRAM_ENABLE_OPEN_CHANNELS") == "true":
         guarded("open_channels", collect_open_channels, state, report, **controls,
                 **({"pages": 4} if recovery else {}))
@@ -504,6 +512,8 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
                 metrics["verified"] = metrics.get("verified", 0) + 1
     flush()
     if continuity:
+        if scheduled:
+            report["confirmed_scheduled_hour"] = continuity.scheduled_count() + report["inserted"]
         diagnostics = None
         if report["inserted"] == 0 and continuity.empty_before >= 1:
             diagnostics = {
@@ -571,6 +581,7 @@ def main():
         report["cpu_seconds"] = round(time.process_time() - cpu_started, 3)
         report["codex_calls"] = 0
         report["verified_per_runtime_hour"] = round(report["verified"] * 3600 / elapsed, 2)
+        report["inserted_per_runtime_hour"] = round(report["inserted"] * 3600 / elapsed, 2)
         if "tavily" in report:
             tavily = report["tavily"]
             if "result_statuses" in tavily:
@@ -585,8 +596,11 @@ def main():
         report["first_milestone"] = FIRST_MILESTONE
         measured = confirmed if args.write else report["verified"]
         report["run_shortfall"] = None if measured is None else max(0, HOURLY_TARGET - measured)
-        report["hourly_shortfall"] = None if not args.write else report["run_shortfall"]
-        report["hourly_target_met"] = None if not args.write or confirmed is None else confirmed >= HOURLY_TARGET
+        hourly_total = report.get("confirmed_scheduled_hour", confirmed)
+        report["hourly_shortfall"] = (max(0, HOURLY_TARGET - hourly_total)
+                                      if args.write and hourly_total is not None else None)
+        report["hourly_target_met"] = (hourly_total >= HOURLY_TARGET
+                                       if args.write and hourly_total is not None else None)
         if "error" in report:
             report["outcome"] = "error"
         elif report.get("schedule_skipped"):

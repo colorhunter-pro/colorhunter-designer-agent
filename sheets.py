@@ -1,5 +1,6 @@
 """Read the two existing tabs and append verified records to the Instagram tab."""
 from email.utils import parsedate_to_datetime
+import http.client
 import json
 import re
 import time
@@ -53,6 +54,8 @@ def tab_range(title, cells):
 def source_identity(value):
     if not isinstance(value, str):
         return None
+    if directory := re.search(r" \| Directory ID: ([0-9a-f]{64})(?:\s|$)", value):
+        return "directory:" + directory[1]
     if gers := re.search(r"GERS: ([\da-f-]{36})", value):
         return gers[1]
     if wikidata := re.match(r"https://www\.wikidata\.org/wiki/(Q[1-9]\d*)(?:\s|$)", value):
@@ -110,10 +113,11 @@ class Sheets:
                 with opener.open(request, timeout=30) as response:
                     return json.load(response)
             except urllib.error.HTTPError as error:
-                if error.code != 429 or attempt == 2:
+                retryable = error.code == 429 or (data is None and error.code in {500, 502, 503, 504})
+                if not retryable or attempt == 2:
                     raise
-                # A quota rejection did not execute the request. Ambiguous writes
-                # are still handled by the existing readback/resume path.
+                # A quota rejection did not execute the request. Never retry
+                # an ambiguous append.
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 if retry_after is None:
                     delay = 2 ** (attempt + 1)
@@ -127,6 +131,10 @@ class Sheets:
                 if delay > 30:
                     raise
                 time.sleep(delay)
+            except (OSError, http.client.HTTPException):
+                if data is not None or attempt == 2:
+                    raise
+                time.sleep(2 ** (attempt + 1))
 
     def values(self, name, cells, render="UNFORMATTED_VALUE"):
         path = "/values/" + quote(tab_range(name, cells), safe="")
@@ -197,14 +205,21 @@ class Sheets:
                                                 self.headers.get("company", DEFAULT_HEADERS["company"]))
         other_identity = self.identity_columns(other_header, OTHER_NAME, OTHER_COMPANY)
         extra = {}
-        for title, headers, field, heading in (
-            (TARGET, self.target_header, "website", self.headers.get("website", DEFAULT_HEADERS["website"])),
-            (OTHER_TAB, other_header, "website", "Сайт компании"),
-            (TARGET, self.target_header, "source", self.headers["source_url"]),
+        for title, headers, website, socials in (
+            (TARGET, self.target_header, self.headers.get("website", DEFAULT_HEADERS["website"]),
+             self.headers.get("other_links", DEFAULT_HEADERS["other_links"])),
+            (OTHER_TAB, other_header, "Сайт компании", "Другие социальные сети"),
         ):
-            if heading in headers:
-                letter = column(headers.index(heading) + 1)
-                extra[(title, field)] = (title, f"{letter}2:{letter}")
+            fields = {
+                "website": website,
+                "source": self.headers["source_url"] if title == TARGET else "Примечания",
+                "phone": self.headers.get("phone", "Телефон") if title == TARGET else "Телефон",
+                "socials": socials, "telegram": "Telegram", "vk": "ВКонтакте",
+                "max": "MAX", "whatsapp": "WhatsApp",
+            }
+            letters = {field: column(headers.index(heading) + 1)
+                       for field, heading in fields.items() if heading in headers}
+            extra.update({(title, field): (title, f"{letter}2:{letter}") for field, letter in letters.items()})
         ranges = [(TARGET, target_identity[0]), (OTHER_TAB, other_identity[0])]
         blocks = self.batch_values(ranges + list(extra.values()))
         columns = dict(zip(extra, blocks[2:]))
@@ -212,14 +227,16 @@ class Sheets:
         for title, rows, (_, name_offset, company_offset) in zip(
             (TARGET, OTHER_TAB), blocks[:2], (target_identity, other_identity)
         ):
-            sites = columns.get((title, "website"), [])
-            sources = columns.get((title, "source"), [])
+            def value(field, offset):
+                cells = columns.get((title, field), [])
+                return cells[offset][0] if offset < len(cells) and cells[offset] else None
+
             for offset, row in enumerate(rows):
                 name = row[name_offset] if name_offset < len(row) else ""
                 company = row[company_offset] if company_offset < len(row) else ""
-                site = sites[offset][0] if offset < len(sites) and sites[offset] else None
-                source = sources[offset][0] if offset < len(sources) and sources[offset] else ""
-                index.add(name, company, website=site, source_id=source_identity(source))
+                index.add(name, company, website=value("website", offset),
+                          source_id=source_identity(value("source", offset)), phone=value("phone", offset),
+                          socials=(value(field, offset) for field in ("socials", "telegram", "vk", "max", "whatsapp")))
                 if title == TARGET and (name or company):
                     index.target_count += 1
         index.target_count = max(index.target_count, len(target_profiles))

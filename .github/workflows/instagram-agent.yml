@@ -75,6 +75,7 @@ jobs:
           INSTAGRAM_ENABLE_OSM: ${{ vars.INSTAGRAM_ENABLE_OSM || 'true' }}
           INSTAGRAM_ENABLE_WIKIDATA: ${{ vars.INSTAGRAM_ENABLE_WIKIDATA || 'true' }}
           INSTAGRAM_IMPORT_REVIEW_QUEUE: ${{ inputs.import_review_queue == true && 'true' || 'false' }}
+          INSTAGRAM_CATALOG_FEEDS: ${{ vars.INSTAGRAM_CATALOG_FEEDS }}
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
           INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}
