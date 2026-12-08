@@ -98,6 +98,7 @@ class Sheets:
         self.headers = headers
         self.other_header = other_instagram_header
         self.target_header = []
+        self.target_grid = {}
 
     def request(self, path, query=None, data=None):
         url = self.base + path
@@ -175,10 +176,12 @@ class Sheets:
         return f"{column(start + 1)}2:{column(end + 1)}", name_index - start, company_index - start
 
     def snapshot(self):
-        metadata = self.request("", {"fields": "sheets(properties(title))"})
+        metadata = self.request("", {"fields": "sheets(properties(title,sheetId,gridProperties(columnCount)))"})
         titles = [item["properties"]["title"] for item in metadata["sheets"]]
         if len(titles) != 2 or set(titles) != {TARGET, OTHER_TAB}:
             raise SheetsError("unexpected_sheet_tabs")
+        self.target_grid = next(item["properties"] for item in metadata["sheets"]
+                                if item["properties"]["title"] == TARGET)
         target, other = self.batch_values([(TARGET, "1:1"), (OTHER_TAB, "1:1")])
         if not target or not target[0] or not other or not other[0]:
             raise SheetsError("missing_sheet_headers")
@@ -272,19 +275,33 @@ class Sheets:
     def append_and_verify(self, records):
         rows = self.record_rows(records)
         last_column = column(len(self.target_header))
-        path = "/values/" + quote(tab_range(TARGET, f"A1:{last_column}"), safe="") + ":append"
-        result = self.request(
-            path,
-            {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
-            {"values": rows},
-        )
-        updates = result["updates"]
-        match = re.fullmatch(rf"(?:'{TARGET}'|{TARGET})!A(\d+):[A-Z]+(\d+)",
-                             updates.get("updatedRange", ""))
-        if not match or updates.get("updatedRows") != len(rows):
-            raise SheetsError("unexpected_append_response")
-        start, end = map(int, match.groups())
-        if start < 2 or end - start + 1 != len(rows):
+        sheet_id = self.target_grid.get("sheetId")
+        grid_width = self.target_grid.get("gridProperties", {}).get("columnCount")
+        if type(sheet_id) is not int or type(grid_width) is not int or grid_width < len(self.target_header):
+            raise SheetsError("missing_target_grid_metadata")
+
+        # values.append infers a logical table and can start in a later column.
+        # appendCells uses the sheet ID and begins in column A after its last data.
+        # Read the full grid width so data outside the mapped headers counts too.
+        existing = self.values(TARGET, f"A1:{column(grid_width)}", render="FORMULA")
+        start = len(existing) + 1
+        if start < 2:
+            raise SheetsError("missing_sheet_headers")
+        end = start + len(rows) - 1
+        cell_rows = []
+        for row in rows:
+            values = []
+            for value in row:
+                if value == "" or value is None:
+                    values.append({})
+                else:
+                    field = "numberValue" if type(value) is int else "stringValue"
+                    values.append({"userEnteredValue": {field: value}})
+            cell_rows.append({"values": values})
+        result = self.request(":batchUpdate", data={"requests": [{
+            "appendCells": {"sheetId": sheet_id, "rows": cell_rows, "fields": "userEnteredValue"},
+        }]})
+        if result.get("replies") != [{}]:
             raise SheetsError("unexpected_append_response")
         saved = self.values(TARGET, f"A{start}:{last_column}{end}")
         if len(saved) != len(rows) or any(
