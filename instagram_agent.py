@@ -11,6 +11,7 @@ import time
 import urllib.error
 from urllib.parse import unquote, urlsplit
 
+from candidate_import import MEDIA_TYPES, load_candidate_file, parse_candidates
 from checkpoint import Checkpoint, CollectionContinuity, CollectionVolume, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture, current_release
 from city_catalogs import collect_city_catalogs
@@ -22,7 +23,7 @@ from official_sites import blocked_policy_hosts, collect_official_sites
 from site_policy import collect_policy_sites
 from professional_directory import public_url
 from regional_collection import collect_open_channels, collect_regions
-from tavily_source import discover_portfolios
+from tavily_source import collect_city_leads, discover_portfolios
 from wikidata_source import discover
 from osm_source import discover_studios
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
@@ -37,22 +38,25 @@ SOURCE_TYPES = {"studio", "directory"}
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 
 
-def load_reviewed_queue(environ):
+def load_reviewed_queue(environ, candidates_path=None):
     inline = environ.get("INSTAGRAM_REVIEWED_BATCH", "")
     feed = environ.get("INSTAGRAM_REVIEWED_FEED_URL", "")
-    if inline and feed:
+    if sum(bool(value) for value in (inline, feed, candidates_path)) > 1:
         raise SourceError("configure_one_reviewed_source")
+    if candidates_path:
+        return load_candidate_file(candidates_path)
+    media_type = environ.get("INSTAGRAM_REVIEWED_FEED_MEDIA_TYPE") or "application/json"
     if feed:
         url = urlsplit(feed)
         token = environ.get("INSTAGRAM_REVIEWED_FEED_TOKEN", "")
         if url.scheme != "https" or not url.hostname or url.username or not token:
             raise SourceError("invalid_reviewed_feed")
-        inline = read_url(feed, {"Authorization": "Bearer " + token},
-                          max_body=512_000, content_type="application/json")
-    batch = json.loads(inline) if inline else []
-    if not isinstance(batch, list):
-        raise SourceError("invalid_reviewed_batch")
-    return batch
+        if media_type not in MEDIA_TYPES:
+            raise SourceError("invalid_reviewed_feed_format")
+        body = read_url(feed, {"Authorization": "Bearer " + token},
+                        max_body=512_000, content_type=media_type)
+        return parse_candidates(body, MEDIA_TYPES[media_type])
+    return parse_candidates(inline, "json") if inline else []
 
 
 def reviewed_batch(environ, report=None, *, tavily_audit=None, regional=False):
@@ -152,6 +156,9 @@ def reviewed_candidate(raw):
         specialization = raw.get("specialization")
         if city and isinstance(specialization, str) and PROFESSION.search(specialization):
             candidate.update(city=city, _geography="RU", specialization=specialization)
+            region = raw.get("region")
+            if isinstance(region, str) and region.strip():
+                candidate["source_note"] = url + " | Регион: " + " ".join(region.split())
         if raw.get("verified_at") and not evidence_date(raw):
             return None
         if verified_at := evidence_date(raw):
@@ -277,7 +284,7 @@ def enrich_contacts(record):
     return result
 
 
-def run(environ, write, report, row_limit=None, *, tavily_audit=None):
+def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates_path=None):
     budget = int(environ.get("INSTAGRAM_SOURCE_BUDGET_SECONDS") or SOURCE_BUDGET_SECONDS)
     if not 30 <= budget <= SOURCE_BUDGET_SECONDS:
         raise SourceError("invalid_source_budget_seconds")
@@ -303,7 +310,14 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     scheduled = environ.get("GITHUB_EVENT_NAME") == "schedule"
     run_id = environ.get("GITHUB_RUN_ID")
     continuity = None
-    if queue_only:
+    if candidates_path:
+        if queue_only:
+            raise SourceError("configure_one_reviewed_source")
+        batch = load_reviewed_queue(environ, candidates_path)
+        collector, automatic, state = Collector(set()), {}, None
+        queue_only = True
+        report["reviewed_queue"] = len(batch)
+    elif queue_only:
         if not state_id:
             raise SheetsError("manual_review_queue_requires_state_spreadsheet")
         batch = load_sheet_review_queue(state_id, sheets.token)
@@ -459,6 +473,9 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     recovery = continuity is not None and continuity.empty_before >= 2
     approved_hosts = environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split()
     controls = dict(keep_going=keep_going, accept=accept, commit=flush)
+    if not queue_only and scheduled and write and state and environ.get("INSTAGRAM_ENABLE_TAVILY_CITIES") == "true":
+        metrics = report["tavily_city_search"] = {}
+        guarded("tavily_city_search", collect_city_leads, environ, state, metrics)
     if not queue_only and (catalogs := environ.get("INSTAGRAM_CATALOG_FEEDS")):
         if state:
             guarded("city_catalogs", collect_city_catalogs, catalogs, state, report, **controls)
@@ -554,6 +571,7 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="Append and verify rows in the existing tab")
+    parser.add_argument("--candidates", help="Import only this private .csv or .json file")
     parser.add_argument("--limit", type=int, help="Optional maximum for a read-only diagnostic")
     args = parser.parse_args()
     if args.limit is not None and (args.limit < 1 or args.write):
@@ -566,7 +584,7 @@ def main():
     started = time.monotonic()
     cpu_started = time.process_time()
     try:
-        run(os.environ, args.write, report, args.limit)
+        run(os.environ, args.write, report, args.limit, candidates_path=args.candidates)
     except (SheetsError, SourceError) as error:
         report["error"] = str(error)
     except urllib.error.HTTPError as error:

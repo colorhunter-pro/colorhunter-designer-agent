@@ -5,6 +5,10 @@ on:
     - cron: '47 * * * *'
   workflow_dispatch:
     inputs:
+      tavily_quota:
+        description: Check remaining free credits without running a search
+        type: boolean
+        default: false
       tavily_audit:
         description: Run one free Tavily search and save diagnostics in private Collector state
         type: boolean
@@ -31,7 +35,7 @@ permissions:
 
 jobs:
   collect:
-    if: github.ref == 'refs/heads/main' && (inputs.import_review_queue == true || (inputs.tavily != true && inputs.tavily_audit != true)) && (github.event_name != 'schedule' || github.run_attempt == '1')
+    if: inputs.tavily_quota != true && github.ref == 'refs/heads/main' && (inputs.import_review_queue == true || (inputs.tavily != true && inputs.tavily_audit != true)) && (github.event_name != 'schedule' || github.run_attempt == '1')
     permissions:
       contents: read
       id-token: write
@@ -79,6 +83,9 @@ jobs:
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
           INSTAGRAM_REVIEWED_BATCH: ${{ secrets.INSTAGRAM_REVIEWED_BATCH }}
           INSTAGRAM_REVIEWED_FEED_URL: ${{ secrets.INSTAGRAM_REVIEWED_FEED_URL }}
+          INSTAGRAM_REVIEWED_FEED_MEDIA_TYPE: ${{ vars.INSTAGRAM_REVIEWED_FEED_MEDIA_TYPE }}
+          INSTAGRAM_ENABLE_TAVILY_CITIES: ${{ vars.INSTAGRAM_ENABLE_TAVILY_CITIES }}
+          TAVILY_API_KEY: ${{ github.event_name == 'schedule' && vars.INSTAGRAM_ENABLE_TAVILY_CITIES == 'true' && secrets.TAVILY_API_KEY || '' }}
           INSTAGRAM_REVIEWED_FEED_TOKEN: ${{ secrets.INSTAGRAM_REVIEWED_FEED_TOKEN }}
         shell: bash
         run: |
@@ -89,7 +96,7 @@ jobs:
           python instagram_agent.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   tavily-audit:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.import_review_queue != true && (inputs.tavily_audit == true || inputs.tavily == true) && github.run_attempt == '1'
+    if: inputs.tavily_quota != true && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.import_review_queue != true && (inputs.tavily_audit == true || inputs.tavily == true) && github.run_attempt == '1'
     permissions:
       contents: read
       id-token: write
@@ -120,3 +127,16 @@ jobs:
           OTHER_INSTAGRAM_HEADER: ${{ vars.OTHER_INSTAGRAM_HEADER }}
           INSTAGRAM_ALLOWED_HOSTS: ${{ vars.INSTAGRAM_ALLOWED_HOSTS }}
         run: python tavily_audit.py
+
+  tavily-quota:
+    if: github.event_name == 'workflow_dispatch' && inputs.tavily_quota == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check free quota without spending credits
+        env:
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+        run: python tavily_source.py
