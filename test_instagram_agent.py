@@ -3,7 +3,7 @@ import json
 import unittest
 from urllib.error import HTTPError
 from contextlib import redirect_stdout
-from unittest.mock import Mock, patch
+from unittest.mock import call, Mock, patch
 
 import instagram_agent
 from identity import Identities
@@ -110,6 +110,8 @@ class SheetsTests(unittest.TestCase):
         self.sheets = Sheets("test_workbook", "test_token", HEADERS, "IG")
         self.header = ["Имя", "Телефон", "Instagram", "Источник", "Проверено", "Компания / студия"]
         self.expected_row = ["Example Designer", "", PROFILE, SOURCE, "2026-01-01"]
+        self.sheets.target_grid = {"sheetId": 123, "gridProperties": {"columnCount": 28}}
+        self.existing_grid = [["header"], ["data"], [""] * 21 + ["separate notes column"]]
 
     def test_reads_both_tabs_and_deduplicates_old_formats(self):
         metadata = {"sheets": [{"properties": {"title": name}} for name in (TARGET, OTHER_TAB)]}
@@ -120,7 +122,7 @@ class SheetsTests(unittest.TestCase):
             response([self.header], [["IG", "Имя и фамилия дизайнера", "Название компании или студии"]]),
             response([["@EXAMPLE_DESIGNER"], [PROFILE]],
                      [['=HYPERLINK("https://instagram.com/example_other";"Instagram")']]),
-            response([], [], []),
+            response([], [], [], []),
         ]) as request:
             target, all_profiles = self.sheets.snapshot()
         self.assertEqual(target, {PROFILE})
@@ -154,35 +156,36 @@ class SheetsTests(unittest.TestCase):
 
     def test_append_and_readback_respect_target_and_header_order(self):
         self.sheets.target_header = self.header
-        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:E4", "updatedRows": 1}}
-        with patch.object(self.sheets, "request", return_value=response) as request:
-            with patch.object(self.sheets, "values", return_value=[self.expected_row]) as read:
+        with patch.object(self.sheets, "request", return_value={"replies": [{}]}) as request:
+            with patch.object(self.sheets, "values", side_effect=[self.existing_grid, [self.expected_row]]) as read:
                 self.assertEqual(self.sheets.append_and_verify([RECORD]), 1)
-        path, options, body = request.call_args.args
-        from urllib.parse import unquote
-        self.assertEqual(unquote(path), f"/values/'{TARGET}'!A1:F:append")
-        self.assertEqual(options, {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
-        self.assertEqual(body["values"], [self.expected_row + [""]])
-        read.assert_called_once_with(TARGET, "A4:F4")
+        path, = request.call_args.args
+        self.assertEqual(path, ":batchUpdate")
+        append, = request.call_args.kwargs["data"]["requests"]
+        self.assertEqual(append["appendCells"]["sheetId"], 123)
+        expected = [{"userEnteredValue": {"stringValue": value}} if value else {}
+                    for value in self.expected_row + [""]]
+        self.assertEqual(append["appendCells"]["rows"], [{"values": expected}])
+        self.assertEqual(read.call_args_list, [call(TARGET, "A1:AB", render="FORMULA"), call(TARGET, "A4:F4")])
 
     def test_readback_accepts_null_cells_and_missing_trailing_cells(self):
         self.sheets.target_header = self.header
-        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:F4", "updatedRows": 1}}
+        response = {"replies": [{}]}
         saved = self.expected_row.copy()
         saved[1] = None
         with patch.object(self.sheets, "request", return_value=response):
-            with patch.object(self.sheets, "values", return_value=[saved]):
+            with patch.object(self.sheets, "values", side_effect=[self.existing_grid, [saved]]):
                 self.assertEqual(self.sheets.append_and_verify([RECORD]), 1)
 
     def test_readback_rejects_nonempty_value_in_blank_cell(self):
         self.sheets.target_header = self.header
-        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:F4", "updatedRows": 1}}
+        response = {"replies": [{}]}
         for value in (0, False, " "):
             with self.subTest(value=value):
                 saved = self.expected_row.copy()
                 saved[1] = value
                 with patch.object(self.sheets, "request", return_value=response):
-                    with patch.object(self.sheets, "values", return_value=[saved]):
+                    with patch.object(self.sheets, "values", side_effect=[self.existing_grid, [saved]]):
                         with self.assertRaisesRegex(SheetsError, "readback_mismatch"):
                             self.sheets.append_and_verify([RECORD])
 
@@ -197,11 +200,13 @@ class SheetsTests(unittest.TestCase):
             "Совпадение с INMYROOM", "Приглашение отправлено", "Дата обращения",
             "Ответ дизайнера", "Статус сотрудничества",
         ]
-        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:W4", "updatedRows": 1}}
-        with patch.object(sheets, "request", return_value=response) as append:
-            with patch.object(sheets, "values", side_effect=lambda *args: append.call_args.args[2]["values"]):
+        sheets.target_grid = self.sheets.target_grid
+        expected = sheets.record_rows([{**RECORD, "followers": 123}])
+        with patch.object(sheets, "request", return_value={"replies": [{}]}) as append:
+            with patch.object(sheets, "values", side_effect=[self.existing_grid, expected]):
                 self.assertEqual(sheets.append_and_verify([{**RECORD, "followers": 123}]), 1)
-        row = append.call_args.args[2]["values"][0]
+        cells = append.call_args.kwargs["data"]["requests"][0]["appendCells"]["rows"][0]["values"]
+        row = [next(iter(cell.get("userEnteredValue", {}).values()), "") for cell in cells]
         self.assertEqual({i + 1: value for i, value in enumerate(row) if value}, {
             1: "Example Designer", 9: "@example_designer", 16: PROFILE,
             18: 123, 22: "2026-01-01", 23: SOURCE,
@@ -223,9 +228,9 @@ class SheetsTests(unittest.TestCase):
 
     def test_readback_mismatch_is_unconfirmed(self):
         self.sheets.target_header = self.header
-        response = {"updates": {"updatedRange": f"'{TARGET}'!A4:E4", "updatedRows": 1}}
+        response = {"replies": [{}]}
         with patch.object(self.sheets, "request", return_value=response):
-            with patch.object(self.sheets, "values", return_value=[["wrong row"]]):
+            with patch.object(self.sheets, "values", side_effect=[self.existing_grid, [["wrong row"]]]):
                 with self.assertRaisesRegex(SheetsError, "readback_mismatch"):
                     self.sheets.append_and_verify([RECORD])
 

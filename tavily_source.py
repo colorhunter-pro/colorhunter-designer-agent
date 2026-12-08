@@ -29,7 +29,7 @@ def request(token, endpoint, payload=None):
         raise SourceError(f"tavily_{endpoint}_failed") from None
 
 
-def require_free_quota(data):
+def require_free_quota(data, *, allow_empty=False):
     account = data["account"]
     if (str(account["current_plan"]).casefold() not in {"researcher", "free"}
             or account["plan_limit"] != 1000
@@ -40,8 +40,16 @@ def require_free_quota(data):
     key = data.get("key", {})
     if key.get("limit") is not None:
         remaining = min(remaining, key["limit"] - key["usage"])
-    if remaining < 1:
+    if remaining < 1 and not allow_empty:
         raise SourceError("tavily_insufficient_free_credits")
+    return max(0, remaining)
+
+
+def quota_status(environ):
+    token = environ.get("TAVILY_API_KEY")
+    if not token:
+        raise SourceError("missing_tavily_secret")
+    return {"free_plan_verified": True, "remaining_free_credits": require_free_quota(request(token, "usage"), allow_empty=True)}
 
 
 # One basic search per scheduled run is at most 744 credits in a 31-day
@@ -74,8 +82,10 @@ def check_scheduled_quota(environ, report):
     token = environ.get("TAVILY_API_KEY")
     if not token:
         raise SourceError("missing_tavily_secret")
-    require_free_quota(request(token, "usage"))
-    report["free_plan_verified"] = True
+    status = quota_status(environ)
+    report.update(status)
+    if status["remaining_free_credits"] < 1:
+        raise SourceError("tavily_insufficient_free_credits")
     return token
 
 
@@ -157,3 +167,66 @@ def discover_portfolios(environ, allowed_hosts, report, *, now=None, audit_rows=
     report["unapproved_domain_skipped"] = statuses.count("unapproved_domain")
     report["evidence_candidates"] = len(candidates)
     return candidates
+
+
+CITY_QUERIES = (
+    "дизайнер интерьера {city} официальный сайт портфолио",
+    "дизайнеры интерьера {city} участники выставки конкурса регионального союза",
+    "студии дизайна интерьера {city} официальный сайт",
+)
+CITY_ROTATION = ("Пенза", "Саратов", "Оренбург", "Уфа") + CITIES
+CITY_SEARCH_MARKER = "tavily-city-search-v1"
+
+
+def collect_city_leads(environ, state, report, *, hour=None):
+    """Send search URLs to the existing per-domain policy queue as leads."""
+    from official_sites import REFERRAL_PREFIX, domain
+
+    hour = int(datetime.now(timezone.utc).timestamp()) // 3600 if hour is None else hour
+    if state.entries.get(CITY_SEARCH_MARKER, -1) >= hour:
+        report["status"] = "already_attempted"
+        return
+    token = check_scheduled_quota(environ, report)
+    city = CITY_ROTATION[hour % len(CITY_ROTATION)]
+    query = CITY_QUERIES[(hour // len(CITY_ROTATION)) % len(CITY_QUERIES)].format(city=city)
+    # Reserve the hour before spending the credit. Timeouts never repeat a charge.
+    state.put(CITY_SEARCH_MARKER, hour)
+    state.flush()
+    report.update(city=city, attempted=1)
+    result = request(token, "search", search_payload(query, [], 20))
+    credits = result.get("usage", {}).get("credits")
+    if type(credits) is not int or credits != 1:
+        raise SourceError("tavily_credit_usage_unconfirmed")
+    additions = {}
+    rows = result["results"]
+    for row in rows:
+        try:
+            url = row.get("url") if isinstance(row, dict) else None
+            if not isinstance(url, str):
+                continue
+            parts = urlsplit(url)
+            host = domain(url)
+            if not host or parts.scheme != "https" or parts.netloc.lower() != host or is_instagram_host(host):
+                continue
+            key = REFERRAL_PREFIX + host
+            if key not in state.entries:
+                additions[key] = {"website": f"https://{host}/", "referrer": "Tavily Search",
+                                  "discovered_hour": hour}
+        except ValueError:
+            continue
+    state.put_many(additions)
+    report.update(status="queued_for_policy_review", results=len(rows), new_domains=len(additions), reported_credits=1)
+
+
+if __name__ == "__main__":
+    import os
+
+    try:
+        report = quota_status(os.environ)
+    except SourceError as error:
+        print(json.dumps({"error": str(error)}))
+        raise SystemExit(1) from None
+    except (ValueError, KeyError, TypeError):
+        print(json.dumps({"error": "tavily_invalid_usage_response"}))
+        raise SystemExit(1) from None
+    print(json.dumps(report, sort_keys=True))

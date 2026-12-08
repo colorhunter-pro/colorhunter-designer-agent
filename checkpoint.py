@@ -59,12 +59,18 @@ class CollectionVolume:
         self.state.put(f"{self.PREFIX}{self.run_id}:{self.batch}", [now, count])
         self.state.flush()
 
+    def last_hour(self, now):
+        return self._count_since(now, 3600)
+
     def last_day(self, now):
+        return self._count_since(now, self.WINDOW)
+
+    def _count_since(self, now, seconds):
         total = 0
         for key, value in self.state.entries.items():
             if key.startswith(self.PREFIX):
                 timestamp, count = value
-                if now - self.WINDOW < timestamp <= now:
+                if now - seconds < timestamp <= now:
                     total += count
         return total
 
@@ -74,23 +80,31 @@ class CollectionContinuity:
 
     KEY = "collector-continuity-v1"
 
-    def __init__(self, state, run_id, scheduled, now):
+    def __init__(self, state, run_id, scheduled, now, hourly_target):
         self.state = state
         self.run_id = run_id
         self.scheduled = scheduled
+        self.hourly_target = hourly_target
         self.hour = now // 3600
         self.previous = state.entries.get(self.KEY, {})
         same_run = self.previous.get("run_id") == run_id
         self.empty_before = self.previous.get("empty_before" if same_run else "empty_streak", 0)
 
+    def scheduled_count(self):
+        if self.previous.get("scheduled_hour") == self.hour:
+            return self.previous.get("scheduled_confirmed", 0)
+        return 0
+
     def already_completed(self):
-        return self.scheduled and self.previous.get("scheduled_hour") == self.hour
+        return self.scheduled and self.scheduled_count() >= self.hourly_target
 
     def finish(self, confirmed, diagnostics):
         empty_streak = self.empty_before + 1 if confirmed == 0 else 0
         self.state.put(self.KEY, {
             "run_id": self.run_id, "empty_before": self.empty_before, "empty_streak": empty_streak,
             "scheduled_hour": self.hour if self.scheduled else self.previous.get("scheduled_hour"),
+            "scheduled_confirmed": (self.scheduled_count() + confirmed if self.scheduled
+                                    else self.previous.get("scheduled_confirmed", 0)),
             "confirmed": confirmed, "diagnostics": diagnostics,
         })
         self.state.flush()

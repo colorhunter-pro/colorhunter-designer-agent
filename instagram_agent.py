@@ -11,8 +11,12 @@ import time
 import urllib.error
 from urllib.parse import unquote, urlsplit
 
+from awards_source import collect_awards
+from candidate_import import MEDIA_TYPES, load_candidate_file, parse_candidates
 from checkpoint import Checkpoint, CollectionContinuity, CollectionVolume, EvidenceCache
 from overture_source import CANDIDATE_PREFIX, collect as collect_overture, current_release
+from city_catalogs import collect_city_catalogs
+from identity import DUPLICATES
 from geography import PROFESSION, publishable, russian_address
 from collector import Collector, SourceError, read_url
 from main import normalize_profile
@@ -20,7 +24,7 @@ from official_sites import blocked_policy_hosts, collect_official_sites
 from site_policy import collect_policy_sites
 from professional_directory import public_url
 from regional_collection import collect_open_channels, collect_regions
-from tavily_source import discover_portfolios
+from tavily_source import collect_city_leads, discover_portfolios
 from wikidata_source import discover
 from osm_source import discover_studios
 from sheets import DEFAULT_HEADERS, DEFAULT_OTHER_INSTAGRAM_HEADER, Sheets, SheetsError
@@ -35,22 +39,25 @@ SOURCE_TYPES = {"studio", "directory"}
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 
 
-def load_reviewed_queue(environ):
+def load_reviewed_queue(environ, candidates_path=None):
     inline = environ.get("INSTAGRAM_REVIEWED_BATCH", "")
     feed = environ.get("INSTAGRAM_REVIEWED_FEED_URL", "")
-    if inline and feed:
+    if sum(bool(value) for value in (inline, feed, candidates_path)) > 1:
         raise SourceError("configure_one_reviewed_source")
+    if candidates_path:
+        return load_candidate_file(candidates_path)
+    media_type = environ.get("INSTAGRAM_REVIEWED_FEED_MEDIA_TYPE") or "application/json"
     if feed:
         url = urlsplit(feed)
         token = environ.get("INSTAGRAM_REVIEWED_FEED_TOKEN", "")
         if url.scheme != "https" or not url.hostname or url.username or not token:
             raise SourceError("invalid_reviewed_feed")
-        inline = read_url(feed, {"Authorization": "Bearer " + token},
-                          max_body=512_000, content_type="application/json")
-    batch = json.loads(inline) if inline else []
-    if not isinstance(batch, list):
-        raise SourceError("invalid_reviewed_batch")
-    return batch
+        if media_type not in MEDIA_TYPES:
+            raise SourceError("invalid_reviewed_feed_format")
+        body = read_url(feed, {"Authorization": "Bearer " + token},
+                        max_body=512_000, content_type=media_type)
+        return parse_candidates(body, MEDIA_TYPES[media_type])
+    return parse_candidates(inline, "json") if inline else []
 
 
 def reviewed_batch(environ, report=None, *, tavily_audit=None, regional=False):
@@ -150,6 +157,9 @@ def reviewed_candidate(raw):
         specialization = raw.get("specialization")
         if city and isinstance(specialization, str) and PROFESSION.search(specialization):
             candidate.update(city=city, _geography="RU", specialization=specialization)
+            region = raw.get("region")
+            if isinstance(region, str) and region.strip():
+                candidate["source_note"] = url + " | Регион: " + " ".join(region.split())
         if raw.get("verified_at") and not evidence_date(raw):
             return None
         if verified_at := evidence_date(raw):
@@ -187,12 +197,14 @@ def load_sheet_review_queue(state_id, token):
         if row[0] != "Подтверждена":
             continue
         padded = row + [""] * (len(REVIEW_QUEUE_HEADERS) - len(row))
-        _, name, company, profile, source, verified_at, source_type, _, _ = padded[:9]
+        _, name, company, profile, source, verified_at, source_type, _, note = padded[:9]
         candidate = {
             "reviewed": True, "verification": "manual_external", "name": name,
             "company": company, "instagram_url": profile, "source_url": source,
             "verified_at": verified_at, "source_type": source_type,
         }
+        if isinstance(note, str) and note.startswith("Регион: "):
+            candidate["region"] = note.removeprefix("Регион: ").partition(" | ")[0].strip()
         for label, field in (("Страна", "country"), ("Город или регион", "city"), ("Специализация", "specialization")):
             if label in rows[0]:
                 idx = rows[0].index(label)
@@ -218,7 +230,7 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
             report["invalid"] += 1
             continue
         match = seen.match(candidate)
-        if match in {"duplicate_instagram", "duplicate_name"}:
+        if match in DUPLICATES:
             report["duplicate"] += 1
             report["identity_checks"][match] += 1
             continue
@@ -237,16 +249,16 @@ def select(batch, collector, seen, limit, report, *, deadline=None, on_verified=
             continue
         if on_manual_review and "verified_at" in candidate:
             on_manual_review(raw.get("overture_place_id"), verified)
+        verified = {**verified, **enrich_contacts(verified)}
         match = seen.match(verified)
-        if match == "duplicate_name":
+        if match in DUPLICATES:
             report["duplicate"] += 1
             report["identity_checks"][match] += 1
             continue
         if match == "studio_match":
             report["identity_checks"][match] += 1
         records.append(verified)
-        seen.add(verified["name"], verified.get("company"), verified.get("instagram_url"),
-                 website=verified.get("website"))
+        seen.add_record(verified)
         if on_verified:
             on_verified(verified)
     return records
@@ -275,7 +287,7 @@ def enrich_contacts(record):
     return result
 
 
-def run(environ, write, report, row_limit=None, *, tavily_audit=None):
+def run(environ, write, report, row_limit=None, *, tavily_audit=None, candidates_path=None):
     budget = int(environ.get("INSTAGRAM_SOURCE_BUDGET_SECONDS") or SOURCE_BUDGET_SECONDS)
     if not 30 <= budget <= SOURCE_BUDGET_SECONDS:
         raise SourceError("invalid_source_budget_seconds")
@@ -301,7 +313,14 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     scheduled = environ.get("GITHUB_EVENT_NAME") == "schedule"
     run_id = environ.get("GITHUB_RUN_ID")
     continuity = None
-    if queue_only:
+    if candidates_path:
+        if queue_only:
+            raise SourceError("configure_one_reviewed_source")
+        batch = load_reviewed_queue(environ, candidates_path)
+        collector, automatic, state = Collector(set()), {}, None
+        queue_only = True
+        report["reviewed_queue"] = len(batch)
+    elif queue_only:
         if not state_id:
             raise SheetsError("manual_review_queue_requires_state_spreadsheet")
         batch = load_sheet_review_queue(state_id, sheets.token)
@@ -310,13 +329,16 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
         state = Checkpoint(state_id, sheets.token, write=write) if state_id else None
         if (state and write and run_id and environ.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}
                 and environ.get("INSTAGRAM_ENABLE_TAVILY") != "true"):
-            continuity = CollectionContinuity(state, run_id, scheduled, int(time.time()))
+            continuity = CollectionContinuity(state, run_id, scheduled, int(time.time()), HOURLY_TARGET)
             if continuity.already_completed():
                 report["schedule_skipped"] = True
                 return
         batch, collector, automatic = reviewed_batch(
             environ, report, tavily_audit=tavily_audit, regional=state is not None
         )
+        if state and write and environ.get("INSTAGRAM_ENABLE_APPROVED_QUEUE") == "true":
+            batch.extend(load_sheet_review_queue(state_id, sheets.token))
+            report["reviewed_queue"] = len(batch)
         blockers = blocked_policy_hosts(state)
         collector.allowed_hosts = {
             host for host in collector.allowed_hosts if host.removeprefix("www.") not in blockers
@@ -333,7 +355,9 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
 
     def report_volume():
         if volume:
-            report["confirmed_scheduled_24h"] = volume.last_day(int(time.time()))
+            now = int(time.time())
+            report["confirmed_scheduled_60m"] = volume.last_hour(now)
+            report["confirmed_scheduled_24h"] = volume.last_day(now)
             report["daily_shortfall"] = max(0, DAILY_TARGET - report["confirmed_scheduled_24h"])
             report["daily_target_met"] = report["daily_shortfall"] == 0
 
@@ -356,10 +380,11 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
             state.flush()
         target_profiles, live_index = sheets.snapshot()
         target_count = live_index.target_count if live_index.target_count is not None else len(target_profiles)
-        fresh = [
-            record for record in pending
-            if live_index.match(record) not in {"duplicate_instagram", "duplicate_name"}
-        ]
+        fresh = []
+        for record in pending:
+            if live_index.match(record) not in DUPLICATES:
+                fresh.append(record)
+                live_index.add_record(record)
         report["duplicate_before_write"] = report.get("duplicate_before_write", 0) + len(pending) - len(fresh)
         rows = [enrich_contacts(record) for record in fresh]
         if rows:
@@ -408,15 +433,15 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     def accept(record):
         if not qualify(record):
             return False
+        record = {**record, **enrich_contacts(record)}
         match = existing.match(record)
-        if match in {"duplicate_instagram", "duplicate_name"}:
+        if match in DUPLICATES:
             report["duplicate"] += 1
             report["identity_checks"][match] += 1
             return False
         if match == "studio_match":
             report["identity_checks"][match] += 1
-        existing.add(record["name"], record.get("company"), record.get("instagram_url"),
-                     website=record.get("website"), source_id=record.get("_source_id"))
+        existing.add_record(record)
         on_verified(record)
         return True
 
@@ -456,9 +481,22 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
     recovery = continuity is not None and continuity.empty_before >= 2
     approved_hosts = environ.get("INSTAGRAM_OFFICIAL_ALLOWED_HOSTS", "").lower().split()
     controls = dict(keep_going=keep_going, accept=accept, commit=flush)
+    if not queue_only and write and state and environ.get("INSTAGRAM_ENABLE_TAVILY_CITIES") == "true":
+        metrics = report["tavily_city_search"] = {}
+        guarded("tavily_city_search", collect_city_leads, environ, state, metrics)
+    if not queue_only and state and environ.get("INSTAGRAM_ENABLE_ADD_AWARDS") == "true":
+        guarded("add_awards", collect_awards, state, report, **controls)
+    if not queue_only and (catalogs := environ.get("INSTAGRAM_CATALOG_FEEDS")):
+        if state:
+            guarded("city_catalogs", collect_city_catalogs, catalogs, state, report, **controls)
+        else:
+            report["source_errors"]["city_catalogs:missing_checkpoint"] += 1
     if not queue_only and state and environ.get("INSTAGRAM_ENABLE_OPEN_CHANNELS") == "true":
         guarded("open_channels", collect_open_channels, state, report, **controls,
                 **({"pages": 4} if recovery else {}))
+    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
+        guarded("official_policy", collect_policy_sites, state, report, **controls,
+                approved_hosts=approved_hosts, **({"expanded": True} if recovery else {}))
     if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_SITES") == "true":
         guarded("official_sites", collect_official_sites, state, report, **controls, approved_hosts=approved_hosts)
     if not queue_only and state:
@@ -472,9 +510,7 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
                 report["overture"]["website_verification"] = evidence_report["overture"]
     elif not queue_only and environ.get("INSTAGRAM_ENABLE_OVERTURE", "true") == "true":
         report["overture"] = {"discovery_status": "missing_checkpoint"}
-    if not queue_only and environ.get("INSTAGRAM_ENABLE_OFFICIAL_POLICY") == "true":
-        guarded("official_policy", collect_policy_sites, state, report, **controls,
-                approved_hosts=approved_hosts, **({"expanded": True} if recovery else {}))
+
 
     for source, candidates in automatic.items():
         metrics = report[source]
@@ -504,6 +540,8 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
                 metrics["verified"] = metrics.get("verified", 0) + 1
     flush()
     if continuity:
+        if scheduled:
+            report["confirmed_scheduled_hour"] = continuity.scheduled_count() + report["inserted"]
         diagnostics = None
         if report["inserted"] == 0 and continuity.empty_before >= 1:
             diagnostics = {
@@ -544,6 +582,7 @@ def run(environ, write, report, row_limit=None, *, tavily_audit=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="Append and verify rows in the existing tab")
+    parser.add_argument("--candidates", help="Import only this private .csv or .json file")
     parser.add_argument("--limit", type=int, help="Optional maximum for a read-only diagnostic")
     args = parser.parse_args()
     if args.limit is not None and (args.limit < 1 or args.write):
@@ -556,7 +595,7 @@ def main():
     started = time.monotonic()
     cpu_started = time.process_time()
     try:
-        run(os.environ, args.write, report, args.limit)
+        run(os.environ, args.write, report, args.limit, candidates_path=args.candidates)
     except (SheetsError, SourceError) as error:
         report["error"] = str(error)
     except urllib.error.HTTPError as error:
@@ -571,6 +610,7 @@ def main():
         report["cpu_seconds"] = round(time.process_time() - cpu_started, 3)
         report["codex_calls"] = 0
         report["verified_per_runtime_hour"] = round(report["verified"] * 3600 / elapsed, 2)
+        report["inserted_per_runtime_hour"] = round(report["inserted"] * 3600 / elapsed, 2)
         if "tavily" in report:
             tavily = report["tavily"]
             if "result_statuses" in tavily:
@@ -585,8 +625,11 @@ def main():
         report["first_milestone"] = FIRST_MILESTONE
         measured = confirmed if args.write else report["verified"]
         report["run_shortfall"] = None if measured is None else max(0, HOURLY_TARGET - measured)
-        report["hourly_shortfall"] = None if not args.write else report["run_shortfall"]
-        report["hourly_target_met"] = None if not args.write or confirmed is None else confirmed >= HOURLY_TARGET
+        hourly_total = report.get("confirmed_scheduled_hour", confirmed)
+        report["hourly_shortfall"] = (max(0, HOURLY_TARGET - hourly_total)
+                                      if args.write and hourly_total is not None else None)
+        report["hourly_target_met"] = (hourly_total >= HOURLY_TARGET
+                                       if args.write and hourly_total is not None else None)
         if "error" in report:
             report["outcome"] = "error"
         elif report.get("schedule_skipped"):

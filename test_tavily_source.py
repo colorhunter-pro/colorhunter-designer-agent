@@ -82,3 +82,37 @@ class TavilyTests(unittest.TestCase):
                 self.assertIn("Москва", query)
                 self.assertIn(phrase, query)
                 self.assertIn("Instagram", query)
+
+    def test_city_leads_reserve_hour_and_queue_hosts_for_policy_review(self):
+        from tavily_source import CITY_SEARCH_MARKER, collect_city_leads
+
+        class State:
+            def __init__(self):
+                self.entries = {}
+
+            def put(self, key, value):
+                self.entries[key] = value
+
+            def put_many(self, entries):
+                self.entries.update(entries)
+
+            def flush(self):
+                pass
+
+        state = State()
+        account = {"current_plan": "Researcher", "plan_limit": 1000, "plan_usage": 93,
+                   "paygo_usage": 0, "paygo_limit": 0}
+        result = {"usage": {"credits": 1}, "results": [
+            {"url": "https://studio.example.com/anna"},
+            {"url": "https://studio.example.com/about"},
+            {"url": "https://instagram.com/anna"},
+        ]}
+        report = {}
+        with patch("tavily_source.request", side_effect=[{"account": account}, result]) as call:
+            collect_city_leads({"TAVILY_API_KEY": "test-key"}, state, report, hour=0)
+            collect_city_leads({"TAVILY_API_KEY": "test-key"}, state, {}, hour=0)
+        self.assertEqual(call.call_count, 2)
+        self.assertIn("дизайнер интерьера Пенза", call.call_args.args[2]["query"])
+        self.assertEqual(state.entries[CITY_SEARCH_MARKER], 0)
+        self.assertEqual(report["new_domains"], 1)
+        self.assertIn("official-referral-v1:studio.example.com", state.entries)

@@ -1,5 +1,6 @@
 """Read the two existing tabs and append verified records to the Instagram tab."""
 from email.utils import parsedate_to_datetime
+import http.client
 import json
 import re
 import time
@@ -53,6 +54,8 @@ def tab_range(title, cells):
 def source_identity(value):
     if not isinstance(value, str):
         return None
+    if directory := re.search(r" \| Directory ID: ([0-9a-f]{64})(?:\s|$)", value):
+        return "directory:" + directory[1]
     if gers := re.search(r"GERS: ([\da-f-]{36})", value):
         return gers[1]
     if wikidata := re.match(r"https://www\.wikidata\.org/wiki/(Q[1-9]\d*)(?:\s|$)", value):
@@ -95,6 +98,7 @@ class Sheets:
         self.headers = headers
         self.other_header = other_instagram_header
         self.target_header = []
+        self.target_grid = {}
 
     def request(self, path, query=None, data=None):
         url = self.base + path
@@ -110,10 +114,11 @@ class Sheets:
                 with opener.open(request, timeout=30) as response:
                     return json.load(response)
             except urllib.error.HTTPError as error:
-                if error.code != 429 or attempt == 2:
+                retryable = error.code == 429 or (data is None and error.code in {500, 502, 503, 504})
+                if not retryable or attempt == 2:
                     raise
-                # A quota rejection did not execute the request. Ambiguous writes
-                # are still handled by the existing readback/resume path.
+                # A quota rejection did not execute the request. Never retry
+                # an ambiguous append.
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 if retry_after is None:
                     delay = 2 ** (attempt + 1)
@@ -127,6 +132,10 @@ class Sheets:
                 if delay > 30:
                     raise
                 time.sleep(delay)
+            except (OSError, http.client.HTTPException):
+                if data is not None or attempt == 2:
+                    raise
+                time.sleep(2 ** (attempt + 1))
 
     def values(self, name, cells, render="UNFORMATTED_VALUE"):
         path = "/values/" + quote(tab_range(name, cells), safe="")
@@ -167,10 +176,12 @@ class Sheets:
         return f"{column(start + 1)}2:{column(end + 1)}", name_index - start, company_index - start
 
     def snapshot(self):
-        metadata = self.request("", {"fields": "sheets(properties(title))"})
+        metadata = self.request("", {"fields": "sheets(properties(title,sheetId,gridProperties(columnCount)))"})
         titles = [item["properties"]["title"] for item in metadata["sheets"]]
         if len(titles) != 2 or set(titles) != {TARGET, OTHER_TAB}:
             raise SheetsError("unexpected_sheet_tabs")
+        self.target_grid = next(item["properties"] for item in metadata["sheets"]
+                                if item["properties"]["title"] == TARGET)
         target, other = self.batch_values([(TARGET, "1:1"), (OTHER_TAB, "1:1")])
         if not target or not target[0] or not other or not other[0]:
             raise SheetsError("missing_sheet_headers")
@@ -197,14 +208,21 @@ class Sheets:
                                                 self.headers.get("company", DEFAULT_HEADERS["company"]))
         other_identity = self.identity_columns(other_header, OTHER_NAME, OTHER_COMPANY)
         extra = {}
-        for title, headers, field, heading in (
-            (TARGET, self.target_header, "website", self.headers.get("website", DEFAULT_HEADERS["website"])),
-            (OTHER_TAB, other_header, "website", "Сайт компании"),
-            (TARGET, self.target_header, "source", self.headers["source_url"]),
+        for title, headers, website, socials in (
+            (TARGET, self.target_header, self.headers.get("website", DEFAULT_HEADERS["website"]),
+             self.headers.get("other_links", DEFAULT_HEADERS["other_links"])),
+            (OTHER_TAB, other_header, "Сайт компании", "Другие социальные сети"),
         ):
-            if heading in headers:
-                letter = column(headers.index(heading) + 1)
-                extra[(title, field)] = (title, f"{letter}2:{letter}")
+            fields = {
+                "website": website,
+                "source": self.headers["source_url"] if title == TARGET else "Примечания",
+                "phone": self.headers.get("phone", "Телефон") if title == TARGET else "Телефон",
+                "socials": socials, "telegram": "Telegram", "vk": "ВКонтакте",
+                "max": "MAX", "whatsapp": "WhatsApp",
+            }
+            letters = {field: column(headers.index(heading) + 1)
+                       for field, heading in fields.items() if heading in headers}
+            extra.update({(title, field): (title, f"{letter}2:{letter}") for field, letter in letters.items()})
         ranges = [(TARGET, target_identity[0]), (OTHER_TAB, other_identity[0])]
         blocks = self.batch_values(ranges + list(extra.values()))
         columns = dict(zip(extra, blocks[2:]))
@@ -212,14 +230,16 @@ class Sheets:
         for title, rows, (_, name_offset, company_offset) in zip(
             (TARGET, OTHER_TAB), blocks[:2], (target_identity, other_identity)
         ):
-            sites = columns.get((title, "website"), [])
-            sources = columns.get((title, "source"), [])
+            def value(field, offset):
+                cells = columns.get((title, field), [])
+                return cells[offset][0] if offset < len(cells) and cells[offset] else None
+
             for offset, row in enumerate(rows):
                 name = row[name_offset] if name_offset < len(row) else ""
                 company = row[company_offset] if company_offset < len(row) else ""
-                site = sites[offset][0] if offset < len(sites) and sites[offset] else None
-                source = sources[offset][0] if offset < len(sources) and sources[offset] else ""
-                index.add(name, company, website=site, source_id=source_identity(source))
+                index.add(name, company, website=value("website", offset),
+                          source_id=source_identity(value("source", offset)), phone=value("phone", offset),
+                          socials=(value(field, offset) for field in ("socials", "telegram", "vk", "max", "whatsapp")))
                 if title == TARGET and (name or company):
                     index.target_count += 1
         index.target_count = max(index.target_count, len(target_profiles))
@@ -255,19 +275,33 @@ class Sheets:
     def append_and_verify(self, records):
         rows = self.record_rows(records)
         last_column = column(len(self.target_header))
-        path = "/values/" + quote(tab_range(TARGET, f"A1:{last_column}"), safe="") + ":append"
-        result = self.request(
-            path,
-            {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
-            {"values": rows},
-        )
-        updates = result["updates"]
-        match = re.fullmatch(rf"(?:'{TARGET}'|{TARGET})!A(\d+):[A-Z]+(\d+)",
-                             updates.get("updatedRange", ""))
-        if not match or updates.get("updatedRows") != len(rows):
-            raise SheetsError("unexpected_append_response")
-        start, end = map(int, match.groups())
-        if start < 2 or end - start + 1 != len(rows):
+        sheet_id = self.target_grid.get("sheetId")
+        grid_width = self.target_grid.get("gridProperties", {}).get("columnCount")
+        if type(sheet_id) is not int or type(grid_width) is not int or grid_width < len(self.target_header):
+            raise SheetsError("missing_target_grid_metadata")
+
+        # values.append infers a logical table and can start in a later column.
+        # appendCells uses the sheet ID and begins in column A after its last data.
+        # Read the full grid width so data outside the mapped headers counts too.
+        existing = self.values(TARGET, f"A1:{column(grid_width)}", render="FORMULA")
+        start = len(existing) + 1
+        if start < 2:
+            raise SheetsError("missing_sheet_headers")
+        end = start + len(rows) - 1
+        cell_rows = []
+        for row in rows:
+            values = []
+            for value in row:
+                if value == "" or value is None:
+                    values.append({})
+                else:
+                    field = "numberValue" if type(value) is int else "stringValue"
+                    values.append({"userEnteredValue": {field: value}})
+            cell_rows.append({"values": values})
+        result = self.request(":batchUpdate", data={"requests": [{
+            "appendCells": {"sheetId": sheet_id, "rows": cell_rows, "fields": "userEnteredValue"},
+        }]})
+        if result.get("replies") != [{}]:
             raise SheetsError("unexpected_append_response")
         saved = self.values(TARGET, f"A{start}:{last_column}{end}")
         if len(saved) != len(rows) or any(
