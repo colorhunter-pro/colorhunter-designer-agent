@@ -113,29 +113,44 @@ def collect_city_catalogs(raw, state, report, *, keep_going, accept, commit):
     }
     prefix = STATE + "record:"
     drain(state, "city_catalogs", prefix, dict, accept, commit, keep_going, metrics)
+    if not feeds:
+        return
     collectors = {}
-    visited = set()
+    rotation_key = STATE + "last-city"
+    cities = [city for city, _ in feeds]
+    previous = state.entries.get(rotation_key)
+    start = (cities.index(previous) + 1) % len(cities) if previous in cities else 0
+    ordered = feeds[start:] + feeds[:start]
+    visited = []
+    week = int(time.time()) // (7 * 86400)
     for _ in range(PAGE_BUDGET):
         if not keep_going():
             break
         now = int(time.time())
         active = []
-        for city, catalogs in feeds:
+        for city, catalogs in ordered:
+            if city not in visited and len(visited) >= MAX_CITIES:
+                continue
             ready = []
             for region, seed in catalogs:
                 cursor = STATE + "feed:" + sha256(seed.encode()).hexdigest()
                 progress = state.entries.get(cursor, {"url": seed})
+                if not progress["url"] and progress.get("week", week) < week:
+                    progress = {"url": seed}
                 if progress["url"] and progress.get("retry_at", 0) <= now:
                     ready.append((city, region, seed, cursor, progress))
-            if ready and (city in visited or len(visited) < MAX_CITIES):
+            if ready:
                 active.extend(ready)
-                visited.add(city)
+                if city not in visited:
+                    visited.append(city)
         if not active:
             break
 
         def fetch_group(jobs):
             results = []
             for city, region, seed, cursor, progress in jobs:
+                if not keep_going():
+                    break
                 host = urlsplit(seed).netloc
                 client = collectors[host]
                 url = progress["url"]
@@ -162,10 +177,12 @@ def collect_city_catalogs(raw, state, report, *, keep_going, accept, commit):
                     after = next(iter(next_urls)) if len(next_urls) == 1 else None
                     if not count and not after:
                         raise SourceError("catalog_schema_missing")
-                    results.append((cursor, {"url": after if after not in seen else None, "seen": seen},
-                                    count, records, "ok"))
+                    results.append((cursor, {"url": after if after not in seen else None,
+                                             "seen": seen, "week": week}, count, records, "ok"))
                 except SourceError as error:
-                    results.append((cursor, {**progress, "retry_at": now + RETRY_SECONDS}, 0, {}, str(error)))
+                    status = str(error)
+                    retry_after = 7 * 86400 if status == "robots_denied" else RETRY_SECONDS
+                    results.append((cursor, {**progress, "retry_at": now + retry_after}, 0, {}, status))
             return results
 
         groups = {}
@@ -187,4 +204,7 @@ def collect_city_catalogs(raw, state, report, *, keep_going, accept, commit):
                     metrics["new_candidates"] += len(saved)
                     state.put_many({**saved, cursor: progress})
         drain(state, "city_catalogs", prefix, dict, accept, commit, keep_going, metrics)
+    if visited:
+        state.put(rotation_key, visited[-1])
+        state.flush()
     metrics["cities"] = len(visited)
